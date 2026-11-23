@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>NS-LM · 長門櫻</title>
+<link rel="icon" href="/static/logo.png">
+<link rel="stylesheet" href="/static/style.css?v=18">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-temp" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-dasharray="3 3"/><path d="M12 7v5l3 2"/></g></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></g></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></g></symbol>
+    <symbol id="i-head" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></g></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></g></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-4v12l-6-4z"/></g></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></g></symbol>
+    <symbol id="i-side-close" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16M15.5 10l-2 2 2 2"/></g></symbol>
+    <symbol id="i-side-open" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16M13.5 10l2 2-2 2"/></g></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></g></symbol>
+    <symbol id="i-regen" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-speak" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></g></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></g></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></g></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  </defs>
+</svg>
+
+<div class="app" id="app">
+  <!-- 左側欄 -->
+  <aside class="side" id="side" aria-label="對話列表">
+    <div class="brand">
+      <button class="logo-btn" id="sideLogo" aria-label="展開側欄"><img src="/static/logo.png" alt="" width="34" height="34"><svg class="i s20"><use href="#i-side-open"/></svg></button>
+      <b>NS-LM</b>
+      <button class="ib sm" id="sideClose" title="收合側欄（Ctrl＋B）" aria-label="收合側欄"><svg class="i"><use href="#i-side-close"/></svg></button>
+    </div>
+    <div class="side-actions">
+      <button class="btn primary grow" id="newChat" title="新對話"><svg class="i s16"><use href="#i-plus"/></svg><span>新對話</span></button>
+      <button class="ib outline" id="tempChat" title="臨時對話（不會保存）" aria-label="臨時對話"><svg class="i"><use href="#i-temp"/></svg></button>
+    </div>
+    <label class="search" id="searchBox"><svg class="i s15"><use href="#i-search"/></svg><input id="search" type="search" placeholder="搜尋對話" aria-label="搜尋對話"></label>
+    <nav class="conv-list" id="convList"></nav>
+    <div class="me">
+      <span class="me-av" id="meAv"><span id="meInitial">你</span><i class="dot"></i></span>
+      <div class="me-text"><b id="meName">你</b><span id="meStatus">線上</span></div>
+      <button class="ib sm full-only" data-reserved="語音輸入（Whisper）還沒接上" title="語音輸入" aria-label="語音輸入"><svg class="i"><use href="#i-mic"/></svg></button>
+      <button class="ib sm full-only" id="ttsToggle" title="語音輸出（朗讀回覆）" aria-label="語音輸出" aria-pressed="false"><svg class="i"><use href="#i-head"/></svg></button>
+      <button class="ib sm" id="openSettings" title="設定" aria-label="設定"><svg class="i"><use href="#i-gear"/></svg></button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <!-- 聊天 -->
+  <main class="chat" id="chat">
+    <header class="chat-head">
+      <button class="logo-btn" id="sideOpen" title="對話列表" aria-label="對話列表"><img src="/static/logo.png" alt="" width="30" height="30"></button>
+      <svg class="i s20 head-icon" id="headIcon"><use href="#i-chat"/></svg>
+      <b class="head-title" id="headTitle" title="點兩下重新命名">新對話</b>
+      <span class="head-sub" id="headSub"></span>
+      <span class="grow"></span>
+      <button class="ib" id="callBtn" title="語音通話" aria-label="語音通話"><svg class="i s20"><use href="#i-phone"/></svg></button>
+      <button class="ib" id="videoBtn" title="視訊通話（Live2D／3D）" aria-label="視訊通話"><svg class="i s20"><use href="#i-video"/></svg></button>
+      <button class="ib" id="profileBtn" title="角色資料" aria-label="角色資料" aria-pressed="true"><svg class="i s20"><use href="#i-user"/></svg></button>
+      <label class="search small hide-md"><input id="msgSearch" type="search" placeholder="搜尋" aria-label="在這段對話中搜尋"><svg class="i s15"><use href="#i-search"/></svg></label>
+    </header>
+    <div class="temp-banner" id="tempBanner" hidden>
+      <span>這是臨時對話：不會存進對話紀錄，關掉網頁就消失。</span>
+      <button class="btn amber" id="keepTemp">儲存成一般對話</button>
+    </div>
+    <section class="messages" id="messages" aria-live="polite"></section>
+    <footer class="composer-wrap">
+      <div class="composer">
+        <button class="ib round" id="attachBtn" title="附加檔案（圖片、檔案）" aria-label="附加檔案" aria-expanded="false"><svg class="i"><use href="#i-plus"/></svg></button>
+        <textarea id="input" rows="1" placeholder="傳訊息給 長門櫻" aria-label="訊息"></textarea>
+        <button class="ib" data-reserved="語音輸入（Whisper）還沒接上" title="語音輸入" aria-label="語音輸入"><svg class="i s20"><use href="#i-mic"/></svg></button>
+        <button class="send" id="send" title="送出" aria-label="送出"><svg class="i s18"><use href="#i-send"/></svg></button>
+        <div class="pop attach-menu" id="attachMenu" role="menu" hidden>
+          <button class="menu-item" role="menuitem" data-reserved="多模態模型推出後才能上傳圖片"><svg class="i c-blue"><use href="#i-image"/></svg><span>上傳圖片</span><em>預留</em></button>
+          <button class="menu-item" role="menuitem" data-reserved="多模態模型推出後才能上傳檔案"><svg class="i c-violet"><use href="#i-file"/></svg><span>上傳檔案</span><em>預留</em></button>
+          <button class="menu-item" role="menuitem" data-reserved="視覺模型推出後才能拍照"><svg class="i c-green"><use href="#i-camera"/></svg><span>拍照</span><em>預留</em></button>
+          <hr><p>目前的模型只讀文字；多模態模型推出後，附件會一起送進模型。</p>
+        </div>
+      </div>
+      <div class="status-row">
+        <span class="typing" id="typing" hidden><span class="dots"><i></i><i></i><i></i></span><b id="typingName">長門櫻</b><span id="typingText">正在輸入…</span></span>
+        <span class="grow"></span>
+        <button class="mchip" id="modelChip" aria-haspopup="dialog" aria-expanded="false" title="模型與思考模式">
+          <b id="chipModel">NSLM-2-90M</b><span class="chip-think" id="chipThink"><svg class="i s13"><use href="#i-bulb"/></svg><span id="chipEffort">中</span></span><svg class="i s14 muted"><use href="#i-down"/></svg>
+        </button>
+        <button class="ib ring-btn" id="ctxBtn" aria-haspopup="dialog" aria-expanded="false" title="上下文用量">
+          <svg class="ring" id="ctxRing" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" class="ring-bg"/></svg>
+        </button>
+        <div class="pop model-pop" id="modelPop" role="dialog" aria-label="模型與思考模式" hidden></div>
+        <div class="pop ctx-pop" id="ctxPop" role="dialog" aria-label="上下文用量" hidden></div>
+      </div>
+    </footer>
+  </main>
+
+  <!-- 角色資料 -->
+  <aside class="profile" id="profile" aria-label="角色資料">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <div class="banner"></div>
+    <div class="profile-body">
+      <span class="p-av" id="pAv"></span>
+      <div class="p-name"><b id="pName">長門櫻</b><span class="badge" id="pBadge">內建角色卡</span></div>
+      <button class="btn soft wide" id="editCard"><svg class="i s15"><use href="#i-edit"/></svg>編輯角色卡</button>
+      <div class="p-box"><div class="cap">簡介</div><p id="pIntro"></p></div>
+      <div class="p-row"><b>記憶</b><button class="link" id="addMemory">＋ 新增</button></div>
+      <ul class="mem-list" id="memList"></ul>
+    </div>
+  </aside>
+</div>
+
+<!-- 設定 -->
+<div class="overlay settings" id="settings" hidden>
+  <div class="set-panel" role="dialog" aria-modal="true" aria-label="設定">
+    <nav class="set-nav" aria-label="設定分類">
+      <div class="set-me"><span class="me-av" id="setMeAv">你</span><span><b id="setMeName">你</b><button class="link small" data-page="profile">編輯個人資料</button></span></div>
+      <label class="search set-search"><svg class="i s15"><use href="#i-search"/></svg><input id="setSearch" type="search" placeholder="搜尋" aria-label="搜尋設定"></label>
+      <div class="set-nav-in" id="setNav"></div>
+    </nav>
+    <main class="set-main">
+      <header class="set-head"><b id="setTitle">設定</b><button class="ib sm" id="closeSettings" title="關閉（ESC）" aria-label="關閉設定"><svg class="i s20"><use href="#i-x"/></svg></button></header>
+      <div class="set-scroll"><div class="set-content" id="setContent"></div></div>
+    </main>
+  </div>
+</div>
+
+<!-- 通話 -->
+<div class="overlay call" id="call" hidden>
+  <header class="call-head">
+    <img id="callAv" src="/static/avatar.png" alt="">
+    <b id="callTitle">與 長門櫻 通話中</b>
+    <span class="call-time"><i></i><span id="callTime">00:00</span></span>
+    <span class="grow"></span>
+    <span class="muted hide-md" id="callInfo"></span>
+    <span class="pill amber">語音辨識與合成：預留</span>
+  </header>
+  <div class="call-body">
+    <section class="stage-col">
+      <div class="stage" id="stage">
+        <div class="grid-floor" id="gridFloor" hidden></div>
+        <button class="stage-gear" id="stageGear" title="舞台模式、模型、動作、光照都在 設定 › 語音與視訊" aria-label="通話舞台設定"><svg class="i s17"><use href="#i-gear"/></svg></button>
+        <div class="stage-center">
+          <div class="halo"><span></span><span></span><img id="stageAv" src="/static/avatar.png" alt=""></div>
+          <b id="stageTitle">Live2D 舞台</b>
+          <p id="stageHint"></p>
+          <div class="bars" id="bars" aria-hidden="true"></div>
+        </div>
+        <div class="selfcam">你的攝影機<br><em>預留：視覺模型推出後啟用</em></div>
+        <div class="caption" id="caption" hidden></div>
+      </div>
+      <div class="call-ctrls">
+        <button class="cb" id="cMic" title="麥克風" aria-label="麥克風" aria-pressed="true"><svg class="i s22"><use href="#i-mic"/></svg></button>
+        <button class="cb" data-reserved="攝影機要等視覺模型推出" title="攝影機（預留）" aria-label="攝影機"><svg class="i s22"><use href="#i-video"/></svg></button>
+        <button class="cb" id="cSpeak" title="朗讀回覆" aria-label="朗讀回覆" aria-pressed="false"><svg class="i s22"><use href="#i-speak"/></svg></button>
+        <button class="cb" id="cChat" title="聊天" aria-label="聊天" aria-pressed="true"><svg class="i s22"><use href="#i-chat"/></svg></button>
+        <button class="cb" id="cSettings" title="語音與視訊設定" aria-label="語音與視訊設定"><svg class="i s22"><use href="#i-sliders"/></svg></button>
+        <button class="cb end" id="cEnd" title="結束通話" aria-label="結束通話"><svg class="i s24 rot135"><use href="#i-phone"/></svg></button>
+      </div>
+    </section>
+    <aside class="call-chat" id="callChat" aria-label="通話聊天">
+      <div class="cc-head"><svg class="i s18 muted"><use href="#i-chat"/></svg><b id="ccTitle"></b><button class="ib sm" id="ccClose" aria-label="關閉聊天" title="關閉聊天"><svg class="i"><use href="#i-x"/></svg></button></div>
+      <div class="cc-list" id="ccList"></div>
+      <div class="cc-input">
+        <div class="cc-box">
+          <textarea id="ccInput" rows="1" placeholder="用打字跟長門櫻說…" aria-label="訊息"></textarea>
+          <button class="send sm" id="ccSend" aria-label="送出"><svg class="i s16"><use href="#i-send"/></svg></button>
+        </div>
+        <div class="muted tiny">語音和打字的訊息都會存進這段對話</div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<dialog id="dlg"><form method="dialog">
+  <p id="dlgText"></p>
+  <input id="dlgInput" hidden>
+  <div class="dlg-btns"><button value="cancel" class="btn ghost">取消</button><button value="ok" class="btn primary" id="dlgOk">確定</button></div>
+</form></dialog>
+<dialog id="choiceDlg"><form method="dialog">
+  <p id="choiceText" style="white-space:pre-line"></p>
+  <div class="dlg-btns" id="choiceBtns"></div>
+</form></dialog>
+<div class="toast" id="toast" role="status"></div>
+<input type="file" id="fileIn" accept=".json,application/json" hidden>
+<script src="/static/app.js?v=30"></script>
+</body>
+</html>

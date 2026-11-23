@@ -1,0 +1,34 @@
+# 本機才有的大型資料與權重：models/ 只保留說明檔與 tokenizer
+/data/
+/models/*
+!/models/README.md
+!/models/tokenizer/
+/models/tokenizer/*/train.log
+
+# 環境與快取
+.venv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# 執行中產生的檔案
+*.log
+PAUSE
+RUNNER.lock
+wandb/
+
+# WebUI 的個人資料：記憶庫、自己的角色卡、遠端伺服器清單
+webui/memory/
+webui/cache/
+webui/remotes.json
+webui/cards/*
+!webui/cards/README.md
+
+# 應用程式（apps/nslm-app）：建置時產生的東西
+apps/nslm-app/node_modules/
+apps/nslm-app/target/
+apps/nslm-app/ui/
+apps/nslm-app/src-tauri/gen/schemas/

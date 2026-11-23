@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "nslm-card-v2.schema.json",
+  "title": "NSLM 角色卡 v2",
+  "description": "NSLM-2 的角色卡格式。★常駐欄位會編成模型每一輪看到的六欄（名稱／自稱／稱呼使用者／語氣／背景／界線）。撰寫規格見 character_card_spec.md；程式驗證：scripts/cards/check_card.py。 2026-11-16 起字數上限不分語言（中／英／日一樣）：常駐設定（★欄位編譯後）合計最多 2048 字元，由 nslm.cards.validate 檢查（JSON Schema 無法表達跨欄位的總量）；按需欄位 lore 300、greeting 400、examples 400。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "nslm_card",
+    "id",
+    "name",
+    "self_ref",
+    "user_ref",
+    "identity",
+    "personality",
+    "speech",
+    "ai_disclosure",
+    "greeting",
+    "examples",
+    "meta"
+  ],
+  "properties": {
+    "nslm_card": {
+      "const": 2
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,40}$",
+      "description": "英文小寫＋底線的代號（檔名）"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "description": "★名稱"
+    },
+    "self_ref": {
+      "type": "string",
+      "maxLength": 20,
+      "description": "★角色的自稱"
+    },
+    "user_ref": {
+      "type": "string",
+      "maxLength": 20,
+      "description": "★角色怎麼稱呼使用者"
+    },
+    "identity": {
+      "type": "string",
+      "description": "★一句話身分；18+ 卡要寫明已成年"
+    },
+    "appearance": {
+      "type": "string",
+      "description": "★一句話外觀"
+    },
+    "world": {
+      "type": "string",
+      "description": "★一句話世界觀"
+    },
+    "relationship": {
+      "type": "string",
+      "description": "★和使用者的關係"
+    },
+    "personality": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "string"
+      },
+      "description": "★個性短語"
+    },
+    "speech": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "string"
+      },
+      "description": "★說話方式，一項一件事"
+    },
+    "catchphrases": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "string"
+      }
+    },
+    "ai_disclosure": {
+      "enum": [
+        "immersive",
+        "honest"
+      ]
+    },
+    "adult": {
+      "type": "boolean",
+      "default": false,
+      "description": "18+ 卡；角色必須是成年人"
+    },
+    "no_guilt_trip": {
+      "type": "boolean",
+      "default": true
+    },
+    "rules": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "string"
+      },
+      "description": "★角色自己的規矩（安全底線程式會加，不要寫）"
+    },
+    "greeting": {
+      "type": "string",
+      "maxLength": 400
+    },
+    "alternate_greetings": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "string",
+        "maxLength": 400
+      }
+    },
+    "examples": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "user",
+          "reply"
+        ],
+        "properties": {
+          "user": {
+            "type": "string",
+            "maxLength": 400
+          },
+          "reply": {
+            "type": "string",
+            "maxLength": 400
+          }
+        }
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "string",
+        "maxLength": 160
+      },
+      "description": "適合對話的情境（生成訓練資料用）"
+    },
+    "lore": {
+      "type": "array",
+      "maxItems": 80,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "keys",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,40}$"
+          },
+          "keys": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 40
+            }
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 300
+          }
+        }
+      }
+    },
+    "teacher_notes": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "給生成資料的大模型看的完整設定；不進小模型"
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "language",
+        "rating",
+        "release"
+      ],
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "language": {
+          "const": "zh-TW"
+        },
+        "rating": {
+          "enum": [
+            "general",
+            "mature"
+          ]
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string"
+          }
+        },
+        "source_work": {
+          "type": "string",
+          "description": "原作名稱（原創角色省略）"
+        },
+        "license": {
+          "type": "string"
+        },
+        "release": {
+          "enum": [
+            "public",
+            "private"
+          ],
+          "description": "原作角色一律 private：只進私人版本"
+        },
+        "intro": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

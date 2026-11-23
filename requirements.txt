@@ -1,0 +1,31 @@
+# PyTorch 請先依顯示卡與 CUDA 版本，從 https://pytorch.org/ 安裝（例如 CUDA 13.x 的 2.14）。
+# 這裡列的是其餘套件；只做推論的話，下面「核心」與「ONNX」兩段就夠了。
+
+# 核心：模型、tokenizer、設定檔
+transformers>=5.19
+tokenizers>=0.23
+safetensors>=0.8
+numpy>=2.0
+PyYAML>=6.0
+Jinja2>=3.1          # chat template
+
+# ONNX 匯出與推論（RK3399 等 CPU 部署）
+onnx>=1.23
+onnxruntime>=1.20    # 共享 KV 緩衝需要 CPU 版 GroupQueryAttention；開發板用 1.31
+
+# 資料處理與合成資料生成（tools/）
+pyarrow>=20
+pandas>=2.2
+OpenCC>=1.1          # 簡轉繁（s2twp）
+regex
+xxhash               # 去重
+aiohttp              # 教師模型（llama-server／Gemini）非同步請求
+requests
+psutil
+tqdm
+
+# Windows：torch.compile 需要（Linux 的 PyTorch 已內建 triton）
+triton-windows; sys_platform == "win32"
+
+# 測試
+pytest

@@ -1,0 +1,36 @@
+# NSLM-2-90M v3（2026-11-21，Base2 用）：nslm-2-90m-v2 加上局部:全域 3:1 注意力，其餘完全相同、參數量不變。
+# 依據：archbench 的受控比較（docs/experiments/archbench.md）。同資料同參數量下，「局部:全域 3:1（視窗 128）＋Muon」
+# 的 bpb 和「全 attention＋Muon」打平（差 0.07%，在雜訊內），比原版 NSLM-2 好 1.8%；RK3399 上 4K 上下文解碼快 2 倍，
+# 32K 的 KV 少 75%。那是 5.8M 非嵌入參數、1 億 token 的結果，90M 尺寸還沒驗證過。
+# Muon 是訓練設定（configs/train/pretrain_base2.yaml），不在這裡。
+# max_position_embeddings、rope_theta 訓練時用 --set 覆寫（和 Base v2 相同：視窗 32768 → 65536）。
+# ONNX 匯出（2026-11-21）：局部層的 KV 狀態固定 127 個位置，只有 6 個全域層的 KV 隨上下文長大；
+# 桌機與開發板的量測在 docs/experiments/local_global_onnx.md（開發板 4K 解碼快 1.83 倍、8K 快 2.34 倍）。
+# SFT（train.py --init <Base2>）會照 checkpoint 自己的 config.json 建模型，不用另外指定這個檔。
+vocab_size: 32768
+hidden_size: 512
+num_hidden_layers: 24
+num_attention_heads: 8
+num_key_value_heads: 2
+head_dim: 64
+intermediate_size: 1536
+max_position_embeddings: 32768
+rope_theta: 1000000
+partial_rotary_factor: 1.0
+nope_every: 0
+qk_norm: true
+attn_gate: headwise
+value_residual: true
+attn_window: 128        # 局部層只看最近 128 個 token（含自己）
+global_every: 4         # 每 4 層的最後一層是全域層 → 局部:全域 3:1（第 4、8、…、24 層全域）
+canon: ""
+canon_kernel: 4
+engram_layers: []
+engram_orders: [2, 3]
+engram_heads_per_order: 2
+engram_table_size: 65536
+engram_head_dim: 64
+engram_conv_kernel: 4
+tie_word_embeddings: true
+pad_token_id: 0
+eos_token_id: 3

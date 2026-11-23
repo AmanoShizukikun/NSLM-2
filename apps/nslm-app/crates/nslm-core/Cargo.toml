@@ -1,0 +1,32 @@
+[package]
+name = "nslm-core"
+description = "NS-LM 應用程式的核心：伺服器連線（OpenAI 格式的 SSE 串流）、伺服器網址正規化、本機儲存"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["onnx"]
+# 裝置上的 ONNX Runtime 引擎（ort_engine.rs）。關掉也能編譯與測試其餘部分。
+onnx = ["dep:ort"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# 0.12 的 rustls-tls 用 ring（Android NDK 與 MSVC 都能直接編，不需要 OpenSSL、cmake、NASM）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+# ONNX Runtime（裝置上推理）。load-dynamic：執行時才載入 onnxruntime 的動態函式庫（Windows 的 onnxruntime.dll、
+# Android 的 libonnxruntime.so），建置時不用連結、也不用下載預編譯的靜態函式庫。版本要和函式庫對上（1.31）。
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+# preserve_order：物件的鍵照原本的順序（對話模板渲染角色卡、動作參數時要和 Python 的 dict 一樣）
+# float_roundtrip：讀進來的浮點數和 Python 寫出去的完全相同（比對資料裡的分數與亂數）
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+thiserror = "2"
+# 和 Python 的 tokenizers 同一套實作；onig＝和 Python 版相同的正規表示式引擎（分詞結果才會逐字相同）
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "time"] }

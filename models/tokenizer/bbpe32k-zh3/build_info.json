@@ -1,0 +1,112 @@
+{
+  "name": "bbpe32k-zh3",
+  "profile": "zh3",
+  "vocab_size": 32768,
+  "seed": 20261108,
+  "sha256": "1c4bab4ce6a2868c20130787bbe50964a9744d9248c9986088c254daa6b03c99",
+  "built": "2026-11-08 13:12",
+  "algorithm": "byte-level BPE, Qwen2 regex, NFC",
+  "control_tokens": "ID 0-63 = nslm/protocol/special_tokens.py（只改名稱，ID 與詞表其餘部分不變）",
+  "corpus": {
+    "fineweb-zhtw": {
+      "lang": "zh",
+      "chars": 90002048,
+      "docs": 85092
+    },
+    "edu-qa": {
+      "lang": "zh",
+      "chars": 25000779,
+      "docs": 27812
+    },
+    "wiki-zh-tw": {
+      "lang": "zh",
+      "chars": 20002401,
+      "docs": 12288
+    },
+    "chat-ns-sft": {
+      "lang": "zh_chat",
+      "chars": 6000105,
+      "docs": 8346
+    },
+    "chat-roleplay": {
+      "lang": "zh_chat",
+      "chars": 6000854,
+      "docs": 9379
+    },
+    "chat-synth": {
+      "lang": "zh_chat",
+      "chars": 24549,
+      "docs": 78
+    },
+    "aozora": {
+      "lang": "ja",
+      "chars": 20002642,
+      "docs": 5323
+    },
+    "tengentoppa": {
+      "lang": "ja",
+      "chars": 15000551,
+      "docs": 21986
+    },
+    "fineweb-edu": {
+      "lang": "en",
+      "chars": 37001212,
+      "docs": 11489
+    }
+  },
+  "coverage_repair": {
+    "missing_chars": 0,
+    "removed_tail_merges": 0,
+    "added_tokens": 0,
+    "added_merges": 0,
+    "final_vocab": 32768,
+    "free_ids": 0
+  },
+  "acceptance": {
+    "chars_per_token": {
+      "zh_web": 1.589,
+      "zh_edu": 1.814,
+      "zh_chat": 1.778,
+      "ja": 1.696,
+      "en": 3.643
+    },
+    "reference_chars_per_token": {
+      "NS-v2-32k": {
+        "zh_web": 1.382,
+        "zh_edu": 1.934,
+        "zh_chat": 1.351,
+        "ja": 1.416,
+        "en": 3.408
+      },
+      "bench-BBPE-tri-32k": {
+        "zh_web": 1.381,
+        "zh_edu": 1.982,
+        "zh_chat": 1.298,
+        "ja": 1.352,
+        "en": 3.432
+      }
+    },
+    "checks": {
+      "roundtrip_zh_web": true,
+      "cpt_zh_web>=0.97x_best_ref(1.382)": true,
+      "roundtrip_zh_edu": true,
+      "cpt_zh_edu>=0.9x_best_ref(1.982)": true,
+      "roundtrip_zh_chat": true,
+      "cpt_zh_chat>=0.97x_best_ref(1.351)": true,
+      "roundtrip_ja": true,
+      "cpt_ja>=0.92x_best_ref(1.416)": true,
+      "roundtrip_en": true,
+      "cpt_en>=0.92x_best_ref(3.432)": true,
+      "control_ids_0_63": true,
+      "zh_common_4808_single_token": true
+    },
+    "zh_common_missing": "",
+    "ja_joyo_missing_count": 0,
+    "passed": true
+  },
+  "sha256_history": [
+    "97ef31993bbdcdec3d4e624431f5c30f34619c7fdd46fe063164a1cdd9a6a74a",
+    "1c4bab4ce6a2868c20130787bbe50964a9744d9248c9986088c254daa6b03c99"
+  ],
+  "protocol": "nslm-chat/1.1"
+}

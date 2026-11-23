@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/nslm-core", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 除錯版不帶完整的除錯資訊：Android 的 debug APK 會把兩個 ABI 的函式庫原樣包進去（帶著是 311 MB）
+[profile.dev]
+debug = "line-tables-only"
+strip = "debuginfo"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

@@ -1,0 +1,41 @@
+# 預訓練資料的打包設定範例（繁中優先三語）：把 paths 換成自己放語料的位置，然後
+#     python scripts/data/pack_pretrain.py --config pretrain_example
+# 打包結果配 configs/data/mix_pretrain_zh3.yaml 的取樣配比使用。公開權重不收 NC 授權或 GPT 產生的資料。
+tokenizer: models/tokenizer/bbpe32k-zh3/tokenizer.json
+out: data/pre-train/packed/pretrain_zh3
+sources:
+  - name: fineweb-zhtw            # FineWeb-2 cmn_Hani 衍生、原生繁體，ODC-By（D17）
+    lang: zh
+    kind: parquet
+    paths: ["data/pre-train/raw/pretrain/fineweb-zhtw/data/*.parquet"]
+    fields: [text]
+    url_field: metadata.url
+    localize: auto                # 只有含中國用語或簡體字形的文件才做 s2twp
+    max_files: 80                 # 每檔約 1.13 億 token → 約 9B；T3（M × 10–15B，權重 0.55、≤ 2 輪）需 ≥ 4B。之後可再加大，已完成的 shard 會跳過
+  - name: edu-qa                  # 現有 V2.2/V2.3 教育問答（預訓練時問與答都計 loss）
+    lang: zh
+    kind: parquet
+    paths: ["data/pre-train/raw/instruct/fineweb-edu-chinese-qa/v2.2-parquet/fineweb-edu-chinese-sft-cleaned-V2.*.parquet"]
+    fields: [instruction, output]
+    localize: auto
+  - name: wiki-zh-tw              # CC BY-SA 4.0
+    lang: zh
+    kind: parquet
+    paths: ["data/pre-train/raw/pretrain/wikipedia-zh-tw/*.parquet"]
+    fields: [title, text]
+    localize: auto
+  - name: aozora                  # 青空文庫，公有領域（HF 標籤 CC-BY-4.0）
+    lang: ja
+    kind: jsonl
+    paths: ["data/pre-train/raw/pretrain/aozorabunko/aozorabunko-dedupe-clean.jsonl"]
+    fields: [text]
+  - name: tengentoppa             # CC-BY-4.0（子集授權待查）
+    lang: ja
+    kind: jsonarray
+    paths: ["data/pre-train/raw/instruct/tengentoppa-sft/tengentoppa-sft-v1.json"]
+    fields: [instruction, output]
+  - name: fineweb-edu-en          # ODC-By 1.0
+    lang: en
+    kind: parquet
+    paths: ["data/pre-train/raw/pretrain/fineweb-edu-en/sample/10BT/*.parquet"]
+    fields: [text]

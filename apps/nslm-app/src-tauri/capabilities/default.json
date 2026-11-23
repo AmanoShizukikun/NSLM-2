@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主視窗：只用核心功能（事件、Channel）與這個應用程式自己的指令",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

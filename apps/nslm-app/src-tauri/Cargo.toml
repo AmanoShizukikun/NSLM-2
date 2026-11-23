@@ -1,0 +1,24 @@
+[package]
+name = "nslm-app"
+description = "NS-LM／長門櫻聊天：Windows 桌面版與 Android（Tauri 2；介面沿用網頁前端，連線與儲存在 Rust）"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nslm_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+nslm-core = { path = "../crates/nslm-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"

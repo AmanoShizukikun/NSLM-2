@@ -1,0 +1,18 @@
+# Base2 第一階段（2026-11-21）：和 pretrain_v2_scratch 相同，只把優化器換成 Muon。
+# Muon 只管隱藏層的二維矩陣（attention、MLP、閘門），學習率 4e-3；嵌入、正規化等其餘參數維持 AdamW 2e-3
+# （archbench 的最佳設定，docs/experiments/archbench.md：r2_nslm2_muon_lr4e-3）。推論完全不變。
+# 總量、視窗訓練時用 --set 覆寫（全部 gold 各一輪、視窗 32768）。
+total_tokens: 6.0e9
+tokens_per_step: 131072
+micro_batch_rows: 2
+seed: 20261115
+precision: bf16
+gradient_checkpointing: false
+ce_chunk: 2048
+optimizer: {name: muon, lr: 2.0e-3, muon_lr: 4.0e-3, momentum: 0.95, betas: [0.9, 0.95], eps: 1.0e-8, weight_decay: 0.1}
+schedule: {warmup_steps: 300, decay_fraction: 0.2, min_lr_ratio: 0.0, decay_shape: linear}
+grad_clip: 1.0
+log_every: 20
+eval_every: 500
+checkpoint_every: 500
+keep_last: 3

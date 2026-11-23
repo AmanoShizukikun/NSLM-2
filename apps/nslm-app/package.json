@@ -1,0 +1,17 @@
+{
+  "name": "nslm-app",
+  "private": true,
+  "version": "0.1.0",
+  "description": "NS-LM／長門櫻聊天：Windows 桌面版與 Android APK（Tauri 2）",
+  "type": "module",
+  "scripts": {
+    "ui": "node scripts/sync-ui.mjs",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "android:apk": "tauri android build --apk --target aarch64 x86_64"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

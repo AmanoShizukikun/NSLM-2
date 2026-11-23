@@ -1,0 +1,15 @@
+# 預訓練取樣配比（第 6.5 節）；packed_root 由 nslm.data.pack 產生
+packed_root: data/pre-train/packed/pretrain_zh3
+tokenizer: models/tokenizer/bbpe32k-zh3/tokenizer.json
+seq_len: 2048
+seed: 20261108
+holdout_shards: 1        # 每個來源保留排序後第一個 shard 當 holdout（加檔不影響）
+holdout_frac: 0.02       # 只有單一 shard 的來源：取尾端 2% 視窗當 holdout（對齊文件邊界）
+eval_windows: 384        # 每個來源約 64 個 2048 視窗；固定 seed，跨次比較是配對比較
+sources:
+  - {name: fineweb-zhtw,   weight: 0.55, max_epochs: 2}
+  - {name: edu-qa,         weight: 0.15, max_epochs: 3}
+  - {name: wiki-zh-tw,     weight: 0.10, max_epochs: 2}
+  - {name: aozora,         weight: 0.04, max_epochs: 4}
+  - {name: tengentoppa,    weight: 0.06, max_epochs: 3}
+  - {name: fineweb-edu-en, weight: 0.10, max_epochs: 2}

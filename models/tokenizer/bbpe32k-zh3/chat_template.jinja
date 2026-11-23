@@ -1,0 +1,157 @@
+{#- NS-LM chat template · protocol nslm-chat/1.1
+    export 時由 nslm/protocol/template.py 依 capability manifest 改寫下列四個 trained_* 設定；請勿手改。
+    自訂參數（HF 不會自動提供，必須由呼叫端傳入 apply_chat_template(**kwargs)）：
+      enable_thinking, enable_actions, enable_adult, persona, user_nickname, skills, tools, lead_action, drop_history_thinking
+    enable_adult（D18）：成人內容模式。只在開啟時多渲染一行「成人內容：開」，關閉時輸出與舊版逐字相同。
+    1.1 新增（沒用到時輸出與 1.0 逐字相同）：
+      tools：[{name, args: [{name, kind, choices, required}], desc}]。有工具時多渲染「工具：開」與 [可用工具]。
+      assistant 訊息的 tool_calls：[{raw: 呼叫 DSL 原文, result: 結果文字}]，渲染成
+        <|tool_call|>raw<|tool_result|>result<|tool_end|>（結果與 <|tool_end|> 由執行端寫入，訓練時不算 loss）。
+      assistant 的 content 可以是片段清單：{type: text, text}、{type: emo, name}（表情 token）、
+        {type: cue, raw}（手勢，渲染成 <|act_start|>raw<|act_end|>）。
+      lead_action（預設 true）：動作開啟時，回覆開頭要有意圖動作區塊；false 時只用表情與手勢。
+    推理強度（2026-11-23，沒給時輸出與舊版逐字相同）：
+      think_effort：low／mid／high／max（或 低／中／高／最高）。思考開時，[模式] 在「思考：開」下面多一行「推理強度：中」。
+      強度是行為引導（影響思考深度），不是 token 截斷線；截斷由執行端的硬上限（4096）負責。
+    與 nslm.protocol.render 的純 Python 版逐字相同（測試會比對）。
+-#}
+{%- set trained_thinking = true -%}
+{%- set trained_actions = true -%}
+{%- set trained_tools = true -%}
+{%- set trained_modalities = ['text'] -%}
+{%- set enable_thinking = enable_thinking | default(false) -%}
+{%- set enable_actions = enable_actions | default(false) -%}
+{%- set drop_history_thinking = drop_history_thinking | default(true) -%}
+{%- set enable_adult = enable_adult | default(false) -%}
+{%- set lead_action = lead_action | default(true) -%}
+{%- set effort_labels = {'low': '低', 'mid': '中', 'high': '高', 'max': '最高', '低': '低', '中': '中', '高': '高', '最高': '最高'} -%}
+{%- set think_effort_label = effort_labels[think_effort] if (enable_thinking and think_effort is defined and think_effort and think_effort in effort_labels) else '' -%}
+{%- set emotion_names = ['neutral', 'happy', 'sad', 'angry', 'surprised', 'relaxed', 'shy', 'worried', 'playful', 'sleepy', 'serious', 'love'] -%}
+{%- if enable_thinking and not trained_thinking -%}{{- raise_exception('unsupported_capability: thinking') -}}{%- endif -%}
+{%- if enable_actions and not trained_actions -%}{{- raise_exception('unsupported_capability: actions') -}}{%- endif -%}
+{%- if tools is defined and tools and not trained_tools -%}{{- raise_exception('unsupported_capability: tools') -}}{%- endif -%}
+
+{#- 不受信任文字一律跳脫 "<|"，使 tokenizer 無法把它比對成控制 token -#}
+{%- macro esc(t) -%}{{- (t | string) | replace('<|', '<⁣|') -}}{%- endmacro -%}
+
+{%- macro render_content(content) -%}
+{%- if content is string -%}{{- esc(content) -}}
+{%- elif content is none -%}
+{%- else -%}
+{%- for part in content -%}
+{%- if part.type == 'text' -%}{{- esc(part.text) -}}
+{%- elif part.type in ['image', 'audio', 'video'] -%}
+{%- if part.type not in trained_modalities -%}{{- raise_exception('unsupported_modality: ' ~ part.type) -}}{%- endif -%}
+{{- '<|' ~ part.type ~ '|>' -}}
+{%- else -%}{{- raise_exception('unknown_content_part: ' ~ part.type) -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_reply(content) -%}
+{%- if content is string -%}{{- esc(content) -}}
+{%- elif content is none -%}
+{%- else -%}
+{%- for part in content -%}
+{%- if part.type == 'text' -%}{{- esc(part.text) -}}
+{%- elif part.type == 'emo' -%}
+{%- if not enable_actions -%}{{- raise_exception('emotion cue requires enable_actions') -}}{%- endif -%}
+{%- if part.name not in emotion_names -%}{{- raise_exception('unknown_emotion: ' ~ part.name) -}}{%- endif -%}
+{{- '<|emo_' ~ part.name ~ '|>' -}}
+{%- elif part.type == 'cue' -%}
+{%- if not enable_actions -%}{{- raise_exception('gesture cue requires enable_actions') -}}{%- endif -%}
+{{- '<|act_start|>' ~ esc(part.raw) ~ '<|act_end|>' -}}
+{%- else -%}{{- raise_exception('unknown_reply_part: ' ~ part.type) -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_data(content) -%}
+{%- if content is string -%}{{- esc(content) -}}
+{%- else -%}
+{%- for it in content -%}
+{{- '- [' ~ esc(it.id | default('?')) ~ '|' ~ esc(it.source | default('unknown')) ~ '|' ~ esc(it.time | default('?')) ~ '] ' ~ esc(it.text) -}}
+{%- if not loop.last -%}{{- '\n' -}}{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_action(a) -%}
+{%- if a is string -%}{{- esc(a) -}}
+{%- else -%}
+{{- esc(a.skill) ~ '(' -}}
+{%- for k, v in (a.args | default({})).items() -%}{{- esc(k) ~ '=' ~ esc(v) -}}{%- if not loop.last -%},{%- endif -%}{%- endfor -%}
+{{- ')' -}}
+{%- endif -%}
+{%- endmacro -%}
+
+{#- ===== system 區塊：固定前綴，可被 KV cache 重用；任何改動都會使前綴快取失效 ===== -#}
+{{- '<|im_start|>system\n' -}}
+{%- if messages and messages[0].role == 'system' -%}{{- render_content(messages[0].content) ~ '\n' -}}{%- endif -%}
+{%- if persona is defined and persona -%}
+{{- '[角色]\n' -}}
+{%- for key, label in [('name', '名稱'), ('self_ref', '自稱'), ('user_ref', '稱呼使用者'), ('style', '語氣'), ('background', '背景'), ('boundaries', '界線')] -%}
+{%- if persona[key] is defined and persona[key] -%}{{- label ~ '：' ~ esc(persona[key]) ~ '\n' -}}{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- if user_nickname is defined and user_nickname -%}{{- '[使用者]\n暱稱：' ~ esc(user_nickname) ~ '\n' -}}{%- endif -%}
+{{- '[模式]\n思考：' ~ ('開' if enable_thinking else '關') ~ '\n' ~ (('推理強度：' ~ think_effort_label ~ '\n') if think_effort_label else '') ~ '動作：' ~ ('開' if enable_actions else '關') ~ '\n' -}}
+{%- if enable_adult -%}{{- '成人內容：開\n' -}}{%- endif -%}
+{%- if tools is defined and tools -%}{{- '工具：開\n' -}}{%- endif -%}
+{%- if enable_actions -%}
+{{- '[可用動作]\n' -}}
+{%- for s in skills | default([]) -%}
+{{- esc(s.name) ~ '(' ~ esc((s.args | default([])) | join(',')) ~ ')' -}}{%- if s.desc is defined and s.desc -%}{{- '：' ~ esc(s.desc) -}}{%- endif -%}{{- '\n' -}}
+{%- endfor -%}
+{%- endif -%}
+{%- if tools is defined and tools -%}
+{{- '[可用工具]\n' -}}
+{%- for t in tools -%}
+{{- esc(t.name) ~ '(' -}}
+{%- for a in t.args | default([]) -%}
+{{- esc(a.name) ~ ('' if (a.required | default(true)) else '?') ~ ':' ~ ((a.choices | join('|')) if (a.kind == 'enum' and a.choices) else (a.kind | default('bare'))) -}}{%- if not loop.last -%},{%- endif -%}
+{%- endfor -%}
+{{- ')' -}}{%- if t.desc is defined and t.desc -%}{{- '：' ~ esc(t.desc) -}}{%- endif -%}{{- '\n' -}}
+{%- endfor -%}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+
+{#- ===== 對話 ===== -#}
+{%- for m in messages -%}
+{%- if loop.first and m.role == 'system' -%}{%- continue -%}{%- endif -%}
+{%- if m.role == 'system' -%}{{- raise_exception('system message must be first') -}}
+{%- elif m.role == 'user' -%}
+{{- '<|im_start|>user\n' ~ render_content(m.content) ~ '<|im_end|>\n' -}}
+{%- elif m.role in ['memory', 'event', 'scene'] -%}
+{{- '<|im_start|>' ~ m.role ~ '\n' ~ render_data(m.content) ~ '<|im_end|>\n' -}}
+{%- elif m.role == 'assistant' -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- generation -%}
+{%- if enable_thinking and m.reasoning_content is defined and m.reasoning_content and ((not drop_history_thinking) or loop.last) -%}
+{{- '<|think_start|>' ~ esc(m.reasoning_content) ~ '<|think_end|>' -}}
+{%- endif -%}
+{%- if enable_actions and lead_action and (m.lead is not defined or m.lead) -%}
+{{- '<|act_start|>' -}}{%- if m.action is defined and m.action -%}{{- render_action(m.action) -}}{%- else -%}{{- 'none' -}}{%- endif -%}{{- '<|act_end|>' -}}
+{%- endif -%}
+{%- if m.tool_calls is defined and m.tool_calls -%}
+{%- if not (tools is defined and tools) -%}{{- raise_exception('tool_calls require tools') -}}{%- endif -%}
+{%- for tc in m.tool_calls -%}
+{{- '<|tool_call|>' ~ esc(tc.raw) ~ '<|tool_result|>' ~ esc(tc.result | default('')) ~ '<|tool_end|>' -}}
+{%- endfor -%}
+{%- endif -%}
+{{- render_reply(m.content) ~ '<|im_end|>' -}}
+{%- endgeneration -%}
+{{- '\n' -}}
+{%- elif m.role == 'tool' -%}{{- raise_exception('tool results belong in assistant.tool_calls[].result (nslm-chat/1.1)') -}}
+{%- else -%}{{- raise_exception('unknown_role: ' ~ m.role) -}}
+{%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- if enable_thinking -%}{{- '<|think_start|>' -}}
+{%- elif enable_actions and lead_action -%}{{- '<|act_start|>' -}}
+{%- endif -%}
+{%- endif -%}
