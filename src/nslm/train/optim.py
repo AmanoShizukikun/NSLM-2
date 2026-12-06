@@ -1,10 +1,3 @@
-"""優化器分組與 WSD 學習率排程。
-
-分組規則：
-- 不做 weight decay：RMSNorm 權重、token embedding（tied 時也是 LM head）、Engram 查表、Canon 卷積核、value residual λ。
-- Muon（選配）：只處理隱藏層的 2D 矩陣（attention、MLP、閘門、Engram 投影）；其餘參數一律 AdamW。
-"""
-
 from __future__ import annotations
 
 import math
@@ -16,7 +9,6 @@ NO_DECAY_KEYS = ("norm", "embed_tokens", "engram.table", "canon", "conv.weight",
 
 
 def param_groups(model: torch.nn.Module, weight_decay: float, use_muon: bool) -> Tuple[List[Dict], List[Dict]]:
-    """回傳（AdamW 分組、Muon 分組）。"""
     decay, no_decay, muon = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -51,7 +43,6 @@ def build_optimizers(model: torch.nn.Module, cfg: Dict) -> List[torch.optim.Opti
 
 def wsd_multiplier(step: int, total: int, warmup: int, decay_frac: float, min_ratio: float = 0.0,
                    shape: str = "linear") -> float:
-    """Warmup–Stable–Decay：線性暖身 → 平台 → 最後 decay_frac 降到 min_ratio（linear 或 1-sqrt）。"""
     if step < warmup:
         return (step + 1) / max(1, warmup)
     decay_start = int(total * (1 - decay_frac))

@@ -1,16 +1,3 @@
-"""預訓練資料管線：多行程讀來源 → 清理 → 斷詞 → 寫成 uint16 token shard（含文件邊界與台灣分數）。
-
-用法（倉庫根目錄）：
-    python scripts/data/pack_pretrain.py --config pretrain_zh3 --workers 12
-
-輸出（每個來源一個資料夾）：
-    <out>/<source>/<shard>.bin       uint16 token 串（每篇文件後接 <|endoftext|>）
-    <out>/<source>/<shard>.idx.npy   int64 [n_docs+1] 文件起點（token 位移）
-    <out>/<source>/<shard>.tw.npy    uint8 [n_docs] 台灣分數 0–3（非中文來源為 255）
-    <out>/<source>/<shard>.json      統計：篇數、token 數、拒收原因、在地化與 PII 次數
-    <out>/manifest.json              全部來源彙整（可重跑：已完成的 shard 會略過）
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -30,7 +17,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from nslm.paths import config_path, repo_path  # noqa: E402
+from nslm.paths import config_path, repo_path
 
 _TOK = None
 
@@ -45,7 +32,6 @@ def _tokenizer(path: str):
 
 
 def _iter_records(path: str, kind: str, fields: List[str], url_field: str, where: Dict | None = None) -> Iterator[Tuple[str, str]]:
-    """where（只有 parquet）：{欄位: 值}，整列都要相等才收，例如 {top: true}（score_corpus 分出的頂級好資料）。"""
     if kind == "parquet":
         import pyarrow.parquet as pq
         pf = pq.ParquetFile(path)
@@ -76,7 +62,6 @@ def _iter_records(path: str, kind: str, fields: List[str], url_field: str, where
 
 
 def process_file(job: Dict) -> Dict:
-    """工作者：處理一個來源檔，寫出一個 shard。"""
     from nslm.data.clean import process, tw_bucket
     out = Path(job["out_prefix"])
     if Path(str(out) + ".json").exists():
@@ -91,7 +76,7 @@ def process_file(job: Dict) -> Dict:
     min_chars = int(job.get("min_chars") or 0)
     for text, url in _iter_records(job["path"], job["kind"], job["fields"], job.get("url_field", ""), job.get("where")):
         stats["read"] += 1
-        if min_chars and len(text) < min_chars:                 # 長文件來源（長上下文階段）：短的不收
+        if min_chars and len(text) < min_chars:
             stats["skip:short"] += 1
             continue
         clean, info = process(text, lang, url, job.get("localize", "auto"))
@@ -143,7 +128,7 @@ def main() -> int:
         if args.only and src["name"] not in args.only:
             continue
         files = sorted(set(p for pat in src["paths"] for p in glob.glob(str(repo_path(pat)))))
-        if src.get("exclude"):                                  # 檔名（不含副檔名）在這裡的不收，例如 v1 的 holdout 對應檔
+        if src.get("exclude"):
             files = [f for f in files if Path(f).stem not in set(src["exclude"])]
         if src.get("max_files"):
             files = files[:int(src["max_files"])]
@@ -155,7 +140,7 @@ def main() -> int:
                          "url_field": src.get("url_field", ""), "lang": src["lang"], "localize": src.get("localize", "auto"),
                          "where": src.get("where"), "min_chars": src.get("min_chars"),
                          "tokenizer": tokenizer, "out_prefix": str(out_root / src["name"] / stem)})
-    jobs.sort(key=lambda j: -os.path.getsize(j["path"]))  # 大檔先跑，避免最後只剩一兩個大檔拖尾
+    jobs.sort(key=lambda j: -os.path.getsize(j["path"]))
     print(f"[pack] {len(jobs)} 個檔案、{args.workers} 個行程 → {out_root}", flush=True)
     t0 = time.time()
     metas = []
@@ -168,7 +153,7 @@ def main() -> int:
                 metas.append(m)
                 print(f"[{i}/{len(jobs)}] {j['source']} {Path(j['path']).name}: {m['docs']} 篇 {m['tokens'] / 1e6:.1f}M token "
                       f"({m['seconds']}s)；經過 {(time.time() - t0) / 60:.1f} 分", flush=True)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 print(f"[{i}/{len(jobs)}] 失敗 {j['path']}: {type(e).__name__}: {e}", flush=True)
     summary: Dict[str, Dict] = {}
     for m in metas:

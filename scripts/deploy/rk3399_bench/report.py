@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""把板上的 measure.py 結果整理成 Markdown 報告：逐元件 decode 成本（A1–A6 對 A0）、KV 格式比較、分段 prefill 的記憶體。
-
-    python scripts/deploy/rk3399_bench/report.py --dir <從板子取回的資料夾> --out docs/experiments/rk3399_components.md
-
-需要 `results_*_t2_chunk64.json`；有 `results_*_t2_oneshot.json` 時會多一張峰值記憶體比較表。
-"""
-
 from __future__ import annotations
 
 import argparse

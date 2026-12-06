@@ -1,26 +1,11 @@
-/* NS-LM 應用程式（Tauri）的外殼：把網頁介面（scripts/deploy/nslm_server_ui.html）的連線與儲存換成 Rust 核心。
-   這個檔在主程式之前載入，放一個 window.NSLM_HOST；主程式看到它，就不直接 fetch 同源的伺服器、不用 localStorage。
-
-   NSLM_HOST 的介面（網頁版的預設實作在 nslm_server_ui.html 開頭）：
-     app            true＝在應用程式裡
-     ready          Promise：本機儲存讀完才開始畫面
-     storage        getItem／setItem／removeItem（同步；背後寫到 Rust 的 Store，一個鍵一個檔）
-     origin()       伺服器網址（顯示用）
-     get(path, key) → { ok, status, json }
-     chat(body, key, signal) → async generator，一個一個吐伺服器的串流事件（JSON）；錯誤用 throw，停止是 AbortError
-   應用程式才有的：
-     server()／setServer(text)   伺服器網址（setServer 會正規化；不能用就 throw，訊息給使用者看）
-     saveFile(name, text)        匯出檔寫到下載資料夾，回傳路徑
-     info                        { version, platform, mobile, data_dir } */
 (() => {
   "use strict";
   const T = window.__TAURI__;
-  if (!T) return;            // 不在應用程式裡（直接用瀏覽器開 ui/）：照網頁版的方式跑
+  if (!T) return;
   const { invoke, Channel } = T.core;
   const SERVER_KEY = "nslmapp.server.v1";
   const ABORTED = "__aborted__";
 
-  // ---------------------------------------------------------------- 儲存：記憶體裡一份，寫入照順序送給 Rust
   const mem = new Map();
   const chains = new Map();
   let storeError = "";
@@ -34,19 +19,33 @@
     getItem: (k) => (mem.has(k) ? mem.get(k) : null),
     setItem(k, v) {
       v = String(v);
-      if (mem.get(k) === v) return;      // 沒變就不寫（介面每次存檔會把所有鍵都寫一遍）
+      if (mem.get(k) === v) return;
       mem.set(k, v);
       persist(k, v);
     },
     removeItem(k) { if (mem.delete(k)) persist(k, null); },
   };
 
-  // ---------------------------------------------------------------- 連線
   let server = "";
-  let engine = "server";     // 推理放哪裡："server"＝連 NSLM 伺服器；"local"＝在這台裝置上（Rust 的 LocalChat＋ONNX Runtime）
+  let engine = "server";
   const ENGINE_KEY = "nslmapp.engine.v1";
   const abortError = () => new DOMException("已停止", "AbortError");
   const needServer = () => { if (!server) throw new Error("還沒有設定伺服器（設定 › 連線與 API）"); };
+  const TOOL_PATHS = new Set(["/tools", "/v1/tools"]);
+  const MODEL_PATHS = new Set(["/models", "/v1/models"]);
+  const engineServers = new Map();
+  const succeeded = (r) => r.status >= 200 && r.status < 300;
+  const asReply = (r) => ({ ok: succeeded(r), status: r.status, json: r.body });
+  const noteEngine = (at, props) => { engineServers.set(at, !!props?.nslm_engine); };
+  const harnessRemote = () => engine !== "local" && !!server && engineServers.get(server) === true;
+  async function engineServer(key) {
+    const at = server;
+    if (!engineServers.has(at)) {
+      const r = await invoke("api_get", { server: at, key: key || null, path: "/props" });
+      if (succeeded(r)) noteEngine(at, r.body);
+    }
+    return engineServers.get(at) === true;
+  }
 
   const host = {
     app: true,
@@ -62,21 +61,26 @@
       storage.setItem(SERVER_KEY, JSON.stringify(url));
       return url;
     },
-    // 推理放哪裡。兩邊回的資料形狀相同，介面其餘部分不用知道是哪一邊。
     local: () => engine === "local",
+    harness: () => engine === "local" || harnessRemote(),
     setEngine(mode) {
       engine = mode === "local" ? "local" : "server";
       storage.setItem(ENGINE_KEY, JSON.stringify(engine));
     },
     async get(path, key) {
-      const local = engine === "local";
-      if (!local) needServer();
-      const r = local ? await invoke("local_get", { path }) : await invoke("api_get", { server, key: key || null, path });
-      return { ok: r.status >= 200 && r.status < 300, status: r.status, json: r.body };
+      if (engine === "local") return asReply(await invoke("local_get", { path }));
+      needServer();
+      if (TOOL_PATHS.has(path) && harnessRemote()) return asReply(await invoke("local_get", { path }));
+      const at = server;
+      if (MODEL_PATHS.has(path)) return asReply(await invoke("remote_models", { server: at, key: key || null }));
+      const r = await invoke("api_get", { server: at, key: key || null, path });
+      if (path === "/props" && succeeded(r)) noteEngine(at, r.body);
+      return asReply(r);
     },
     async *chat(body, key, signal) {
       const local = engine === "local";
       if (!local) needServer();
+      const remote = !local && await engineServer(key) ? { url: server, key: key || null, model: body.model || null } : null;
       if (signal?.aborted) throw abortError();
       const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const queue = [];
@@ -86,11 +90,11 @@
       ch.onmessage = (ev) => { if (ev && ev.__end) ended = true; else queue.push(ev); poke(); };
       const cancel = () => { invoke("chat_cancel", { id }).catch(() => {}); };
       signal?.addEventListener("abort", cancel, { once: true });
-      (local ? invoke("local_chat_start", { id, body, onEvent: ch }) : invoke("chat_start", { id, server, key: key || null, body, onEvent: ch }))
+      (local || remote ? invoke("local_chat_start", { id, body, remote, onEvent: ch }) : invoke("chat_start", { id, server, key: key || null, body, onEvent: ch }))
         .catch((e) => { failure = String(e); })
         .then(() => {
           settled = true; poke();
-          setTimeout(() => { ended = true; poke(); }, 1500);   // 保險：結尾的 __end 沒到也不要卡住
+          setTimeout(() => { ended = true; poke(); }, 1500);
         });
       try {
         for (;;) {
@@ -101,12 +105,91 @@
         if (failure !== null) throw (failure === ABORTED || signal?.aborted ? abortError() : new Error(failure));
       } finally {
         signal?.removeEventListener("abort", cancel);
-        if (!settled) cancel();          // 介面提早離開（例外、切換對話）：把連線關掉
+        if (!settled) cancel();
       }
     },
     saveFile: (name, text) => invoke("save_export", { name, content: text }),
+    perf: (set) => invoke("local_perf", set ? { set } : {}),
+    device: (set) => invoke("local_device", { set: set || null }),
+    precision: (set) => invoke("local_precision", { set: set || null }),
+    preload: (model, nCtx) => invoke("local_preload", { model, nCtx: nCtx || 0 }),
+    models: {
+      manifest: (url) => invoke("models_manifest", { url }),
+      installed: () => invoke("models_installed"),
+      download(id, opts, onProgress) {
+        const ch = new Channel();
+        ch.onmessage = (p) => { if (p) onProgress(p); };
+        return invoke("models_download", { id, source: opts.source, sources: opts.sources || {}, optional: !!opts.optional, onProgress: ch });
+      },
+      cancel: (id) => invoke("models_cancel", { id }),
+      remove: (id) => invoke("models_delete", { id }),
+      verify: (id) => invoke("models_verify", { id }),
+      importFolder: (path) => invoke("models_import", { path }),
+    },
+    reminders: (op, store, args, now) => invoke("reminders", { op, store, args: args || {}, now }),
+    toolDecide: (id, allow, always) => invoke("local_tool_decide", { id, allow, always: !!always }),
+    session: {
+      get: (id) => invoke("session_get", { id }),
+      op: (id, op, to) => invoke("session_op", { id, op, to: to || null }),
+      remove: (id) => invoke("session_delete", { id }),
+    },
+    attention: () => invoke("app_attention").catch(() => {}),
     exit: () => invoke("app_exit"),
   };
+
+  const alarms = window.NSLMReminders;
+  if (alarms) {
+    host.remindersNative = {
+      sync: (list) => alarms.sync(JSON.stringify(list)),
+      allowed: () => !!alarms.notifyAllowed(),
+      ask: () => alarms.askNotify(),
+      dismiss: (id) => { if (typeof alarms.dismiss === "function") alarms.dismiss(String(id)); },
+    };
+  }
+
+  const native = window.NSLMNative;
+  if (native && typeof native.ttsSpeak === "function") {
+    let seq = 0, ttsCb = null, sttCb = null, micCb = null;
+    window.__nslmSpeech = (kind, data) => {
+      if (kind === "tts-start") { if (ttsCb && ttsCb.id === data) ttsCb.onStart?.(); }
+      else if (kind === "tts-end") { if (ttsCb && ttsCb.id === data.id) { const cb = ttsCb; ttsCb = null; cb.onEnd?.(!!data.ok); } }
+      else if (kind === "stt-partial") sttCb?.onPartial?.(data);
+      else if (kind === "stt-final") { const cb = sttCb; sttCb = null; cb?.onFinal?.(data); }
+      else if (kind === "stt-error") { const cb = sttCb; sttCb = null; cb?.onError?.(data.message, !!data.fatal); }
+      else if (kind === "mic-ready") micCb?.onReady?.();
+      else if (kind === "mic-speech") micCb?.onSpeech?.(!!data);
+      else if (kind === "mic-partial") micCb?.onPartial?.(data);
+      else if (kind === "mic-final") micCb?.onFinal?.(data);
+      else if (kind === "mic-nomatch") micCb?.onFinal?.("");
+      else if (kind === "mic-error") { const cb = micCb; if (data.fatal) micCb = null; cb?.onError?.(data.message, !!data.fatal); }
+      else if (kind === "mic-fallback") { const cb = micCb; micCb = null; cb?.onFallback?.(); }
+      else if (kind === "test-played") window.__nslmTestPlayed?.(data);
+      else if (kind.startsWith("seg-")) window.__nslmSeg?.(kind, data);
+    };
+    host.speech = {
+      tts: {
+        label: "手機系統的語音合成",
+        available: () => !!native.ttsAvailable(),
+        speak(text, cb = {}) { const id = "u" + (++seq); ttsCb = { id, ...cb }; native.ttsSpeak(id, String(text)); },
+        stop() { ttsCb = null; native.ttsStop(); },
+      },
+      stt: {
+        label: "手機系統的語音辨識",
+        available: () => !!native.sttAvailable(),
+        start(opts = {}) { sttCb = opts; native.sttStart(opts.lang || "zh-TW"); },
+        stop() { sttCb = null; native.sttStop(); },
+      },
+    };
+    if (typeof native.micOpen === "function") {
+      host.speech.mic = {
+        label: "手機的連續收音（麥克風只開一次）",
+        available: () => !!native.micSupported(),
+        open(opts = {}) { micCb = opts; native.micOpen(opts.lang || "zh-TW"); },
+        close() { micCb = null; native.micClose(); },
+        gate(speaking) { native.micGate(!!speaking); },
+      };
+    }
+  }
 
   host.ready = (async () => {
     const dump = await invoke("store_load");
@@ -119,10 +202,9 @@
     document.documentElement.classList.toggle("mobile-app", !!host.info.mobile);
   })();
 
-  // Android 的返回鍵：有開著的東西（設定、選單、側欄抽屜）就關掉它，沒有就結束應用程式
   T.app?.onBackButtonPress?.(() => {
-    const open = !document.getElementById("settings").hidden || document.getElementById("dlg").open
-      || !document.getElementById("modelPop").hidden || !document.getElementById("ctxPop").hidden
+    const open = !document.getElementById("settings").hidden || document.getElementById("dlg").open || !document.getElementById("call").hidden
+      || !document.getElementById("modelPop").hidden || !document.getElementById("ctxPop").hidden || !document.getElementById("slashMenu").hidden
       || document.getElementById("app").matches(".side-open, .profile-force");
     if (document.getElementById("dlg").open) document.getElementById("dlg").close("cancel");
     else if (open) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));

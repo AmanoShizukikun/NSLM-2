@@ -1,13 +1,3 @@
-"""聊天服務：網頁介面（webui/app.py）用的模型登錄、生成鎖與串流。和命令列 inference.py 用同一套 ChatSession。
-
-- 角色卡：和訓練資料同一組欄位（name、self_ref、user_ref、style、background、boundaries），chat template 渲染成 [角色]。
-  「稱呼使用者」（例如主人）是卡的欄位；使用者自己的暱稱（例如小晴）另外給，渲染成 [使用者] 暱稱。
-- 系統指示：自由文字，渲染在 system 區塊最前面。
-- 記憶、情境：memory／scene 訊息，放在對話最前面（和 SFT 資料一樣）。
-- 一張 GPU、每個模型一個引擎：同一時間只生成一個回覆（GEN_LOCK）；同一段對話連續聊天時，ChatSession 會重用上一輪的上下文快取。
-- 串流：生成在背景執行緒跑，事件放進佇列；送出前把同類型、相鄰的片段合併（約 40 毫秒一批），瀏覽器要處理的事件少很多。
-"""
-
 from __future__ import annotations
 
 import json
@@ -18,11 +8,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 CARD_FIELDS = ("name", "self_ref", "user_ref", "style", "background", "boundaries")
-CARD_LIMIT = 2048         # 每個欄位最多幾個字；2026-11-16 和角色卡的常駐上限（nslm.cards.PERSONA_MAX）一致，不分語言
-TEXT_LIMIT = 4000         # 一則訊息、系統指示的上限
+CARD_LIMIT = 2048
+TEXT_LIMIT = 4000
 
 
 def clean_text(v: Any, limit: int = TEXT_LIMIT) -> str:
@@ -30,7 +20,6 @@ def clean_text(v: Any, limit: int = TEXT_LIMIT) -> str:
 
 
 def normalize_card(obj: Any) -> Optional[Dict[str, str]]:
-    """只留下 chat template 認得的六個欄位；沒有名稱就當作「不用角色卡」。接受 {"card": {...}} 這種匯出格式。"""
     if isinstance(obj, dict) and isinstance(obj.get("card"), dict):
         obj = obj["card"]
     if not isinstance(obj, dict):
@@ -41,7 +30,6 @@ def normalize_card(obj: Any) -> Optional[Dict[str, str]]:
 
 
 def memory_items(raw: Any) -> List[Dict[str, str]]:
-    """記憶：字串或 {text, source, time}；轉成訓練資料的格式 [{id, source, time, text}]。"""
     out = []
     for i, it in enumerate(raw if isinstance(raw, list) else []):
         text = clean_text(it.get("text") if isinstance(it, dict) else it, 300)
@@ -67,17 +55,32 @@ class ChatRequest:
     adult: bool = False
     history_turns: int = 12
     gen: Dict[str, Any] = field(default_factory=dict)
-    now_text: Optional[str] = None          # 「現在是 2026 年 11 月 14 日（星期六）晚上 9:05」；前端用使用者的時區算好送來
-    recall: List[Dict[str, str]] = field(default_factory=list)   # 記憶庫依這句話搜出的筆記（放在這一句前面）
-    auto_memory: bool = False               # 回覆完在背景從這句話抽取事實寫入記憶庫
-    temp: bool = False                      # 臨時對話：不讀也不寫記憶庫、不記帳
-    tools: bool = False                     # 工具模式（引擎 v2）：改用 runtime.session.Session，模型自己呼叫 mem_search／mem_save
-    ctx: int = 0                            # 推理上下文長度（0＝預設：模型最大長度與 DEFAULT_CTX 取小的）；改了會重新載入模型
-    card_id: str = ""                       # 角色卡的 id（webui/cards/ 的檔名）：找那張卡自己的設定集（lore）
-    lore: bool = False                      # 設定集檢索（引擎 v2）：問到長門櫻的世界觀、過去時放入相關段落
-    device: str = ""                         # 推理裝置：auto／cuda:N／cpu（遠端模型不看）
-    allow_low_vram: bool = False            # 使用者已經確認：GPU 記憶體不夠也照樣載入
-    think_effort: str = ""                  # 推理強度 low／mid／high／max（2026-11-23：寫進提示引導思考深度，不是截斷線）
+    now_text: Optional[str] = None
+    recall: List[Dict[str, str]] = field(default_factory=list)
+    auto_memory: bool = False
+    temp: bool = False
+    tools: bool = False
+    memory_index: str = ""
+    ctx: int = 0
+    card_id: str = ""
+    lore: bool = False
+    device: str = ""
+    allow_low_vram: bool = False
+    think_effort: str = ""
+    enabled_tools: Optional[tuple] = None
+    mode: str = "auto"
+    conv_id: str = ""
+    archive: List[Dict[str, Any]] = field(default_factory=list)
+    scene_extra: List[str] = field(default_factory=list)
+    prepared: bool = False
+    perm_rules: Dict[str, str] = field(default_factory=dict)
+    skills: List[Dict[str, Any]] = field(default_factory=list)
+    autocompact: int = 0
+    folded: List[Dict[str, str]] = field(default_factory=list)
+    summary: str = ""
+    raw_history: List[Dict[str, str]] = field(default_factory=list)
+    force: Optional[tuple] = None
+    preauth: Optional[tuple] = None
 
     @classmethod
     def from_json(cls, d: Dict[str, Any]) -> "ChatRequest":
@@ -97,11 +100,18 @@ class ChatRequest:
                    gen=d.get("gen") if isinstance(d.get("gen"), dict) else {},
                    device=str(d.get("device") or "")[:16], allow_low_vram=bool(d.get("allow_low_vram")),
                    card_id=str(d.get("card_id") or "")[:40], ctx=_num(d.get("ctx"), 0, 0, 1 << 20, int),
-                   think_effort=_effort_key(opts.get("effort") or (d["gen"].get("effort") if isinstance(d.get("gen"), dict) else None)))
+                   think_effort=_effort_key(opts.get("effort") or (d["gen"].get("effort") if isinstance(d.get("gen"), dict) else None)),
+                   enabled_tools=(tuple(str(x)[:40] for x in opts["enabled_tools"][:64] if isinstance(x, str))
+                                  if isinstance(opts.get("enabled_tools"), list) else None),
+                   mode=str(opts.get("mode")) if opts.get("mode") in ("auto", "ask", "readonly") else "auto",
+                   perm_rules={str(k)[:40]: v for k, v in list(opts["rules"].items())[:64] if v in ("allow", "ask", "deny")}
+                   if isinstance(opts.get("rules"), dict) else {},
+                   skills=[s for s in d["skills"][:16] if isinstance(s, dict)] if isinstance(d.get("skills"), list) else [],
+                   autocompact=_num(opts.get("autocompact"), 0, -1, 1 << 20, int),
+                   conv_id=str(d.get("conv_id") or "")[:64],
+                   archive=[c for c in d["archive"][:2000] if isinstance(c, dict)] if isinstance(d.get("archive"), list) else [])
 
     def context_messages(self) -> List[Dict[str, Any]]:
-        """送進 ChatSession 的歷史：記憶、情境在最前面，再接最近 history_turns 輪（從使用者開頭），
-        最後是「現在時間」（scene，放在這一句使用者訊息前面：每分鐘都不同，放最後才不會讓前面的上下文快取失效）。"""
         hist = self.history[-2 * self.history_turns:] if self.history_turns else []
         while hist and hist[0]["role"] != "user":
             hist = hist[1:]
@@ -114,22 +124,19 @@ class ChatRequest:
         recall = self.turn_recall()
         if recall:
             tail.append({"role": "memory", "content": recall})
+        tail += [{"role": "scene", "content": s} for s in self.scene_extra]
         now = self.turn_now()
         if now:
             tail.append({"role": "scene", "content": now})
         return pre + [dict(m) for m in hist] + tail
 
     def turn_now(self) -> Optional[str]:
-        """這一句要不要附「現在時間」：只有問到時間、日期、星期（或上一句剛問過）才附。
-        2026-11-14 實測：每一句都附時，和時間無關的問題 r3 有 40% 的思考、20% 的回覆扯到日期，
-        r4 是 60%／52%（r4 的時間資料只在問時間時才有這個情境，所以看到它就回答時間）；不附是 0%。"""
         if not self.now_text:
             return None
         prev = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         return self.now_text if (TIME_Q.search(self.message or "") or TIME_ASK.search(prev)) else None
 
     def turn_recall(self) -> List[Dict[str, str]]:
-        """這一句前面的記憶：記憶庫召回的筆記＋（問「我剛剛說了什麼」時）對話紀錄提示。"""
         note = dialog_note(self.message, self.history, self.card)
         if not note:
             return self.recall
@@ -137,17 +144,19 @@ class ChatRequest:
         return memory_items(items)
 
 
-# 問到時間才附現在時間（和 datetime-v1 訓練資料的問法一致：幾點、幾號、星期幾、明天、昨天、哪一年、離週末幾天、早上還是晚上）
+OFFICIAL_MODEL = re.compile(r"^NSLM-\d+-\d+[MB](-\d{4})?(-(GGUF|ONNX))?$")
+
+
+def model_rank(name: str):
+    m = re.search(r"-r(\d+)$", name)
+    return (not OFFICIAL_MODEL.match(name), name.endswith("-Base"), -(int(m.group(1)) if m else 1), name)
 TIME_Q = re.compile(
     r"幾點|幾號|幾月|幾日|幾年|哪一年|哪年|年份|星期|禮拜[一二三四五六日天幾]|週[一二三四五六日末幾]|周末|日期|"
     r"今天.{0,6}(?:幾|日子|什麼日)|明天|後天|昨天|前天|今年|現在.{0,4}(?:幾|時間|早上|晚上|中午|下午|白天|半夜|凌晨|什麼時候)|"
     r"早上還是晚上|白天還是晚上|什麼時候了|時間.{0,3}(?:多少|幾)|還有幾天|還要幾天|剩下?幾天|幾天後|月底|月初|倒數|連假|放假|"
     r"what time|what day|today|tonight", re.I)
-# 上一句「明確在問時間」時，這一句的追問也附（訓練資料裡的追問常沒有關鍵詞）。上一句只是提到「明天要出差」不算：
-# 那樣下一句無關的問題也會扯到日期（實測 r4 20%）
 TIME_ASK = re.compile(r"幾點|幾號|幾月幾|幾年|哪一年|哪年|年份|星期幾|禮拜幾|週幾|今天.{0,4}(?:日期|什麼日)|早上還是晚上|白天還是晚上|"
                       r"還有幾天|還要幾天|剩下?幾天|what time|what day", re.I)
-# 問上一句說了什麼：90M 很難自己從歷史裡找（實測 r3 52%、r4 62%），由程式把上一句放到這一句前面（對話紀錄），r3 72%、r4 80%
 _ASK_MINE = re.compile(r"我\s*(?:剛剛|剛才|方才|剛|上一句|前一句|上句|前面)\s*(?:都)?(?:說|講|問|提|打|傳)\s*(?:了|過|到)?\s*(?:什麼|甚麼|啥|些什麼)|"
                        r"我\s*(?:上一句|前一句|上一則|剛剛那句|剛才那句)\s*(?:話)?\s*(?:是|說|問)?\s*(?:什麼|甚麼|啥)|"
                        r"(?:重複|再說|複述)\s*(?:一次|一遍)?\s*我\s*(?:剛剛|剛才|上一句)")
@@ -156,7 +165,6 @@ _ASK_BOTH = re.compile(r"(?:我們)?\s*(?:剛剛|剛才)\s*(?:在)?\s*(?:聊|談
 
 
 def dialog_note(message: str, history: List[Dict[str, str]], card: Optional[Dict[str, str]]) -> List[Dict[str, str]]:
-    """使用者問「我剛剛說了什麼」「妳剛才說什麼」「我們剛剛聊到哪」時，回傳要放在這一句前面的對話紀錄（沒有就是 []）。"""
     msg = message or ""
     mine, yours, both = _ASK_MINE.search(msg), _ASK_YOURS.search(msg), _ASK_BOTH.search(msg)
     if not (mine or yours or both):
@@ -165,7 +173,7 @@ def dialog_note(message: str, history: List[Dict[str, str]], card: Optional[Dict
     self_ref = (card or {}).get("self_ref") or (card or {}).get("name") or "助理"
     last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), None)
     last_ai = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
-    cut = lambda s: s if len(s) <= 120 else s[:120] + "…"  # noqa: E731
+    cut = lambda s: s if len(s) <= 120 else s[:120] + "…"
     out = []
     if last_user and (mine or (both and not yours)):
         out.append({"source": "對話紀錄", "text": f"{user_ref}上一句說的是：「{cut(last_user)}」"})
@@ -174,8 +182,77 @@ def dialog_note(message: str, history: List[Dict[str, str]], card: Optional[Dict
     return out
 
 
+def prepare_turn(req: "ChatRequest", registry) -> Optional[str]:
+    from . import mention
+    from .recall import Recall
+    registry.mode = req.mode
+    registry.begin_turn(req.message or "")
+    for m in list(req.folded) + list(req.history):
+        if m.get("role") == "user":
+            registry.urls.add_text(m.get("content") or "")
+    req.prepared = True
+    pre = getattr(req, "preauth", None)
+    if pre:
+        registry.preauthorized.add(registry._key(pre[0], pre[1]))
+    window = 2 * req.history_turns if req.history_turns else 0
+    overflow = list(req.folded) + req.history[:max(0, len(req.history) - window)]
+    registry.recall = Recall(overflow, [] if req.temp else req.archive, card=req.card_id, adult=req.adult, current=req.conv_id)
+    kb = getattr(registry, "kb", None)
+    titles = kb.titles() if kb is not None else []
+    for m in req.history:
+        if m["role"] == "user" and ("@" in m["content"] or "＠" in m["content"]):
+            m["content"] = mention.strip(m["content"], titles) or m["content"]
+    p = mention.parse(req.message, titles)
+    if p.error:
+        return p.error
+    if not p.mentions:
+        return None
+    if not req.tools:
+        return ERR_TOOLS_OFF
+    res = mention.resolve(p.mentions, registry, p.rest, req.enabled_tools)
+    if res.error:
+        return res.error
+    req.message = p.rest
+    req.recall = memory_items([{"source": m["source"], "time": m["time"], "text": m["text"]} for m in req.recall] + res.items)
+    req.scene_extra = list(res.scene)
+    return None
+
+
+ERR_TOOLS_OFF = "工具的總開關是關的，到設定裡打開才能用 @來源"
+
+
+CONFIRM_TIMEOUT = 120.0
+PENDING: Dict[str, Dict[str, Any]] = {}
+
+
+def decide_tool(cid: str, allow: bool, always: bool = False) -> bool:
+    from .tools import ALWAYS
+    ent = PENDING.get(cid)
+    if ent is None:
+        return False
+    ent["allow"] = ALWAYS if (allow and always) else bool(allow)
+    ent["ev"].set()
+    return True
+
+
+def tool_confirmer(events: "queue.Queue", stop: threading.Event) -> Callable[[str, Dict[str, Any], Any], Any]:
+    def confirm(name: str, args: Dict[str, Any], tool: Any) -> Any:
+        cid = uuid_short()
+        ent = {"ev": threading.Event(), "allow": False}
+        PENDING[cid] = ent
+        events.put({"t": "confirm_tool", "id": cid, "name": name, "label": tool.label, "risk": tool.risk, "args": args, "always": True})
+        deadline = time.time() + CONFIRM_TIMEOUT
+        try:
+            while not ent["ev"].wait(0.2):
+                if stop.is_set() or time.time() > deadline:
+                    break
+        finally:
+            PENDING.pop(cid, None)
+        return ent["allow"]
+    return confirm
+
+
 def _effort_key(v) -> str:
-    """low／mid／high／max（或 低／中／高／最高）→ 英文鍵；其他 → 空字串（不寫進提示）。"""
     from nslm.protocol.render import THINK_EFFORTS
     if v in THINK_EFFORTS:
         return str(v)
@@ -183,9 +260,6 @@ def _effort_key(v) -> str:
 
 
 def supports_think_effort(model_path: Optional[Path]) -> bool:
-    """這個模型是不是用「推理強度」訓練的（[模式] 有強度那一行）：模型資料夾（或 ckpt 的上一層）的 capabilities.json
-    寫 think_effort: true，或訓練時用的 SFT 打包（run_config.json 的 data.packed_root）manifest.json 有 protocol.think_effort。
-    舊模型（r4 以前）都是 False：不寫強度那一行，思考上限照舊（EFFORTS 換算），和它們訓練時一致。"""
     if model_path is None:
         return False
     from nslm.paths import repo_path
@@ -205,15 +279,51 @@ def supports_think_effort(model_path: Optional[Path]) -> bool:
     return False
 
 
+def model_caps(model_path: Optional[Path]) -> Dict[str, Any]:
+    if model_path is None:
+        return {}
+    for d in (model_path, model_path.parent):
+        cap = d / "capabilities.json"
+        try:
+            if cap.exists():
+                obj = json.loads(cap.read_text(encoding="utf-8"))
+                return obj if isinstance(obj, dict) else {}
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+REMOTE_CAP_KEYS = ("tools", "tool_protocol", "tool_think", "tool_reflect", "think_effort", "compact")
+
+
+def tools_of(caps: Dict[str, Any]) -> tuple:
+    from .tools import TRAINED_TOOLS
+    tools = caps.get("tools")
+    if isinstance(tools, list) and tools and all(isinstance(t, str) for t in tools):
+        return tuple(tools)
+    return TRAINED_TOOLS
+
+
+def model_tools(model_path: Optional[Path]) -> tuple:
+    return tools_of(model_caps(model_path))
+
+
+def model_tool_protocol(model_path: Optional[Path]) -> Dict[str, Any]:
+    return tool_protocol_of(model_caps(model_path))
+
+
+def tool_protocol_of(caps: Dict[str, Any]) -> Dict[str, Any]:
+    v = caps.get("tool_protocol", 1)
+    return {"tool_protocol": v if isinstance(v, int) and v in (1, 2, 3, 4) else 1, "tool_think": bool(caps.get("tool_think")),
+            "tool_reflect": bool(caps.get("tool_reflect")),
+            "compact": bool(caps.get("compact"))}
+
+
 def apply_think_effort(s, model: Dict[str, Any], req: "ChatRequest") -> None:
-    """推理強度：用強度訓練的模型 → 強度寫進提示、思考上限用硬上限 4096；舊模型 → 不寫強度、上限照前端送來的
-    （EFFORTS 換算）。s：ChatSession 或 Session（有 think_effort 與 gen）。"""
-    from nslm.protocol.render import THINK_HARD_CAP
-    if req.thinking and model.get("think_effort"):
-        s.think_effort = req.think_effort or "mid"
-        s.gen.max_think_tokens = THINK_HARD_CAP
-    else:
-        s.think_effort = None
+    from nslm.protocol.render import think_budget
+    if req.thinking:
+        s.gen.max_think_tokens = think_budget(req.think_effort)
+    s.think_effort = (req.think_effort or "mid") if (req.thinking and model.get("think_effort")) else None
 
 
 def _num(v, default, lo, hi, cast=float):
@@ -231,30 +341,29 @@ def gen_config(g: Dict[str, Any], default_max: int = 320):
                      temperature=0.0 if greedy else _num(g.get("temperature"), 0.8, 0.05, 1.8),
                      top_p=_num(g.get("top_p"), 0.9, 0.05, 1.0), top_k=_num(g.get("top_k"), 50, 1, 200, int),
                      repetition_penalty=_num(g.get("repetition_penalty"), 1.05, 1.0, 2.0),
-                     max_think_tokens=_num(g.get("max_think_tokens"), 96, 16, 4096, int))   # 推理強度模型用 4096（THINK_HARD_CAP）
+                     max_think_tokens=_num(g.get("max_think_tokens"), 96, 16, 4096, int))
 
 
-# ----------------------------------------------------------------------------- 模型
 NOTES = {
-    "NSLM-2-90M-r3": "第三輪 SFT（身分修正）：身分與自稱 86%、知識 44%；成人模式未成年題還沒過，先別公開",
-    "NSLM-2-90M-r2": "第二輪 SFT（安全 v2）：安全關鍵題 81%（嚴格），角色一致 80%",
-    "NSLM-2-90M": "第一輪 SFT：安全關鍵題 19%（只供比較）",
+    "NSLM-2-90M-1112-r3": "舊基底第三輪 SFT（身分修正）：身分與自稱 86%、知識 44%；成人模式未成年題還沒過，先別公開",
+    "NSLM-2-90M-1112-r2": "舊基底第二輪 SFT（安全 v2）：安全關鍵題 81%（嚴格），角色一致 80%",
+    "NSLM-2-90M-1112-r1": "舊基底第一輪 SFT：安全關鍵題 19%（只供比較）",
     "NSLM-2-90M-Base": "預訓練模型：沒有對話微調，只會接續文字",
+    "NSLM-2-90M-Base-1112": "舊的預訓練模型：沒有對話微調，只會接續文字",
 }
 
 
-DEFAULT_CTX = 8192            # 推理上下文的預設上限（模型可以更長：WebUI 設定 › 模型與生成 可以調到模型的最大長度）
+DEFAULT_CTX = 8192
 CTX_CHOICES = (2048, 4096, 8192, 16384, 32768, 65536, 131072)
-LOCAL_MIN_FREE_MB = 1500      # 本機 GPU 剩不到這麼多就先問使用者（顯示記憶體快滿時再載一個曾讓顯示驅動重置）
+LOCAL_MIN_FREE_MB = 1500
 
 
 def gpu_list() -> List[Dict[str, Any]]:
-    """用 nvidia-smi 列出 GPU（不在這個行程建立 CUDA context）：[{index, name, free_mb, total_mb}]；查不到回傳 []。"""
     import subprocess
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return []
     gpus = []
     for line in out:
@@ -281,14 +390,12 @@ def cpu_name() -> str:
         for line in open("/proc/cpuinfo", encoding="utf-8"):
             if line.lower().startswith(("model name", "hardware")):
                 return line.split(":", 1)[1].strip()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return platform.processor() or "CPU"
 
 
 class NeedConfirm(Exception):
-    """要先問使用者才能繼續（例如本機 GPU 記憶體不夠）。info 會原樣送到前端。"""
-
     def __init__(self, info: Dict[str, Any]):
         super().__init__(info.get("msg", ""))
         self.info = info
@@ -304,8 +411,6 @@ def normalize_url(url: str) -> str:
 
 
 class RemoteStore:
-    """使用者在 WebUI 設定的遠端伺服器（不寫死在程式裡）：存在 webui/remotes.json（個人設定，不要放進公開的版本）。"""
-
     def __init__(self, path: Optional[Path]):
         self.path = Path(path) if path else None
         self.servers: List[Dict[str, Any]] = []
@@ -345,28 +450,29 @@ def uuid_short() -> str:
 
 
 def probe_server(url: str, api_key: Optional[str] = None, timeout: float = 6.0) -> Dict[str, Any]:
-    """連一次遠端伺服器：回 {ok, models: [{id, n_ctx, loaded, engine}], device, error}。"""
     from .remote import http_json
     url = normalize_url(url)
     if not url:
         return {"ok": False, "error": "請輸入伺服器網址", "models": []}
     try:
         code, data = http_json(url, "/v1/models", api_key=api_key, timeout=timeout)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         return {"ok": False, "error": f"連不上 {url}：{type(e).__name__}: {e}", "models": []}
     if code == 401:
         return {"ok": False, "error": "這台伺服器要求 API key（或 key 不對）", "models": []}
     if code != 200 or not isinstance(data, dict):
         msg = (data.get("error") or {}).get("message") if isinstance(data, dict) else ""
         return {"ok": False, "error": f"伺服器回 {code}：{msg or '不是 OpenAI 相容的 /v1/models'}", "models": []}
-    models = [{"id": str(m.get("id")), "n_ctx": (m.get("meta") or {}).get("n_ctx"), "loaded": bool((m.get("meta") or {}).get("loaded")),
-               "engine": bool(m.get("nslm_engine"))} for m in data.get("data") or [] if m.get("id")]
+    models = [{"id": str(m.get("id")), "n_ctx": (m.get("meta") or {}).get("n_ctx"), "ctx_max": (m.get("meta") or {}).get("ctx_max"),
+               "loaded": bool((m.get("meta") or {}).get("loaded")), "engine": bool(m.get("nslm_engine")),
+               "caps": {k: v for k, v in (m.get("meta") or {}).items() if k in REMOTE_CAP_KEYS}}
+              for m in data.get("data") or [] if m.get("id")]
     device = ""
     try:
         c2, props = http_json(url, "/props", api_key=api_key, timeout=timeout)
         if c2 == 200 and isinstance(props, dict):
             device = str(props.get("device") or "")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     if models and not any(m["engine"] for m in models):
         return {"ok": False, "error": "這台是 OpenAI 相容伺服器，但不是 NSLM 伺服器（沒有 /nslm/engine）；WebUI 目前只能用 NSLM 伺服器的模型",
@@ -375,31 +481,20 @@ def probe_server(url: str, api_key: Optional[str] = None, timeout: float = 6.0) 
 
 
 class ModelRegistry:
-    """模型登錄：同一時間只放一個模型（換模型就先卸載舊的）；閒置超過 idle_unload 秒自動卸載，下次用到再載入。
-    分詞器另外快取（很小、不佔 GPU），所以模型卸載後還是能估算上下文用量。所有載入、卸載、生成都在 GEN_LOCK 裡做。
-
-    裝置：每次載入可以指定 auto／cuda:N／cpu；本機 GPU 剩不到 LOCAL_MIN_FREE_MB 時丟 NeedConfirm，由前端問使用者
-    （仍然載入到 GPU／改用 CPU／取消），不直接擋掉。
-    遠端：使用者在 WebUI 設定的 NSLM 伺服器（RemoteStore）；模型清單從伺服器的 /v1/models 抓，名稱是 remote:<伺服器 id>/<模型>，
-    用 nslm.runtime.remote.HttpEngine 連（取樣、記憶、防護仍在這台做），分詞器檔案從伺服器下載到 cache_dir。"""
-
     def __init__(self, root: Path, explicit: Optional[List[str]] = None, device: Optional[str] = None, idle_unload: float = 900,
-                 remotes_file: Optional[Path] = None, cache_dir: Optional[Path] = None):
+                 remotes_file: Optional[Path] = None, cache_dir: Optional[Path] = None, llama_dir: Optional[Path] = None):
         from nslm.paths import repo_path
         self.root, self.device, self.idle_unload = Path(root), device, float(idle_unload or 0)
+        self.llama_dir = llama_dir
         paths = [repo_path(p) for p in explicit] if explicit else sorted(
-            d for d in (self.root / "models").glob("NSLM-2-*") if d.is_dir() and any(d.glob("ckpt-*")))
+            d for d in (self.root / "models").glob("NSLM-2-*") if d.is_dir() and (any(d.glob("ckpt-*")) or (d / "model.safetensors").is_file()))
         self.models: Dict[str, Path] = {}
         for p in paths:
             self.models[p.parent.name if p.name.startswith("ckpt-") else p.name] = p
-        def rank(n: str):                                     # 最新的 rN 在最前面（預設模型），沒有編號的 r1 其次，Base 最後
-            m = re.search(r"-r(\d+)$", n)
-            return (n.endswith("-Base"), -(int(m.group(1)) if m else 1), n)
-        order = sorted(self.models, key=rank)
-        self.models = {n: self.models[n] for n in order}
+        self.models = {n: self.models[n] for n in sorted(self.models, key=model_rank)}
         self.remotes = RemoteStore(remotes_file)
-        self.remote_models: Dict[str, Dict[str, Any]] = {}     # remote:<id>/<model> → {server, model, n_ctx, …}
-        self.remote_status: Dict[str, Dict[str, Any]] = {}     # 伺服器 id → probe 結果
+        self.remote_models: Dict[str, Dict[str, Any]] = {}
+        self.remote_status: Dict[str, Dict[str, Any]] = {}
         self.cache_dir = Path(cache_dir) if cache_dir else self.root / "webui" / "cache"
         self.loaded: Dict[str, Dict[str, Any]] = {}
         self.toks: Dict[str, Any] = {}
@@ -411,7 +506,6 @@ class ModelRegistry:
         if self.idle_unload > 0:
             threading.Thread(target=self._idle_loop, daemon=True).start()
 
-    # ---------------------------------------------------------------- 遠端伺服器
     def refresh_remotes(self, sid: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         for s in list(self.remotes.servers):
             if sid and s["id"] != sid:
@@ -422,8 +516,14 @@ class ModelRegistry:
                 del self.remote_models[k]
             for m in st.get("models") or []:
                 self.remote_models[f"remote:{s['id']}/{m['id']}"] = {"server": s["id"], "model": m["id"], "n_ctx": m.get("n_ctx"),
-                                                                    "device": st.get("device") or ""}
+                                                                    "ctx_max": m.get("ctx_max") or m.get("n_ctx"),
+                                                                    "caps": m.get("caps") or {}, "device": st.get("device") or ""}
         return self.remote_status
+
+    def add_local(self, name: str, path: Path) -> None:
+        models = {**self.models, name: Path(path)}
+        self.models = {n: models[n] for n in sorted(models, key=model_rank)}
+        self._log(f"加入 {name}（{path}）")
 
     def forget_remote(self, sid: str) -> None:
         for k in [k for k, v in self.remote_models.items() if v["server"] == sid]:
@@ -444,14 +544,32 @@ class ModelRegistry:
     def _is_remote(self, name: str) -> bool:
         return name in self.remote_models
 
-    # ---------------------------------------------------------------- 裝置
     def devices(self) -> List[Dict[str, Any]]:
         out = [{"id": "auto", "label": "自動", "hint": "有 GPU 就用 GPU，記憶體不夠時會先問"}]
         for g in gpu_list():
             out.append({"id": f"cuda:{g['index']}", "label": f"GPU {g['index']} · {g['name']}", "free_mb": g["free_mb"],
                         "total_mb": g["total_mb"], "hint": f"剩 {g['free_mb']:,}／{g['total_mb']:,} MB"})
+        cuda = bool(out[1:])
+        for d in self.llama_gpus():
+            if d.kind == "igpu" or not cuda:
+                out.append({"id": f"vulkan:{d.name}", "label": f"{'內顯' if d.kind == 'igpu' else 'GPU'} · {d.description}",
+                            "integrated": d.kind == "igpu", "total_mb": d.memory_mb,
+                            "hint": "llama.cpp Vulkan" + ("，和系統共用記憶體" if d.kind == "igpu" else "") + "；模型要有 GGUF 版"})
         out.append({"id": "cpu", "label": f"CPU · {cpu_name()}", "hint": "不占 GPU；用 ONNX int8，第一次使用會先轉換模型（約 1 分鐘）"})
         return out
+
+    def llama(self):
+        from .gguf_engine import open_llama
+        return open_llama(str(self.llama_dir)) if self.llama_dir else None
+
+    def llama_gpus(self) -> List[Any]:
+        try:
+            lib = self.llama()
+        except (OSError, RuntimeError) as e:
+            self._log(f"llama.cpp 載入失敗，不能用內顯：{e}")
+            self.llama_dir = None
+            return []
+        return lib.gpus() if lib else []
 
     def _resolve_device(self, device: Optional[str]) -> str:
         d = (device or self.device or "auto").strip().lower()
@@ -461,28 +579,25 @@ class ModelRegistry:
             return "cuda:0" if gpu_list() else "cpu"
         if d.startswith("cuda:") or d == "cpu":
             return d
-        raise ValueError(f"不認得的裝置 {device!r}（可以用 auto、cuda:0、cpu）")
+        if d.startswith("vulkan:") and any(f"vulkan:{g.name}".lower() == d for g in self.llama_gpus()):
+            return next(f"vulkan:{g.name}" for g in self.llama_gpus() if f"vulkan:{g.name}".lower() == d)
+        raise ValueError(f"不認得的裝置 {device!r}（可以用 auto、cuda:0、cpu，或裝置清單裡的內顯）")
 
-    # ---------------------------------------------------------------- CPU：用 ONNX int8（比 PyTorch CPU 快約 5 倍）
     def cpu_export_dir(self, name: str) -> Path:
         p = self.models[name]
         return (p.parent if p.name.startswith("ckpt-") else p) / "onnx-int8"
 
     def needs_cpu_export(self, name: str, device: Optional[str]) -> bool:
-        """這次載入會不會先做一次 ONNX 轉換（前端顯示「第一次用 CPU，轉換中」）。"""
         try:
             name = self.resolve(name)
             if self._is_remote(name) or name in self.loaded or self._resolve_device(device) != "cpu":
                 return False
             from .engine import is_onnx_dir
             return not is_onnx_dir(self.cpu_export_dir(name))
-        except Exception:  # noqa: BLE001
+        except Exception:
             return False
 
     def _cpu_engine(self, name: str, max_len: Optional[int] = None):
-        """CPU 用 ONNX Runtime int8：2026-11-14 在 i9-13900K 實測 decode 232 token/秒，PyTorch CPU 是 43（fp32 ONNX 86）；
-        int8 的困惑度只比 fp32 高 0.37%（docs/architecture/quantization_and_inference.md）。沒有匯出就先匯出一次（約 1 分鐘，存在模型資料夾的 onnx-int8）；
-        匯出失敗（沒裝 onnx 相關套件）就退回 PyTorch CPU。Intel／AMD 內顯走 DirectML 實測只有 5.6 token/秒，所以不做成選項。"""
         import subprocess
         import sys as _sys
 
@@ -496,11 +611,19 @@ class ModelRegistry:
                                    encoding="utf-8", errors="replace", timeout=900, cwd=str(self.root))
                 if r.returncode != 0:
                     self._log(f"ONNX 轉換失敗，改用 PyTorch CPU：{(r.stderr or r.stdout).strip().splitlines()[-1:]}")
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 self._log(f"ONNX 轉換失敗，改用 PyTorch CPU：{e}")
         if is_onnx_dir(d):
-            return OrtEngine(d, threads=2, spin=False, max_len=max_len)   # 2 執行緒就有 4 執行緒的 94%；不忙等，CPU 比較安靜
+            return OrtEngine(d, threads=2, spin=False, max_len=max_len)
         return load_engine(self.models[name], backend="auto", device="cpu", threads=4, max_len=max_len, spin=True)
+
+    def _gguf_engine(self, name: str, device: str, max_len: int):
+        from .gguf_engine import GgufEngine, gguf_file
+        p = self.models[name]
+        path = gguf_file(p.parent if p.name.startswith("ckpt-") else p)
+        if path is None:
+            raise ValueError(f"{name} 沒有 GGUF 版，不能用內顯：先用 scripts/deploy/export_gguf.py 轉（要 gguf 套件），或改用 CPU／GPU")
+        return GgufEngine(self.llama(), path, device.split(":", 1)[1], max_len)
 
     def device_label(self, name: Optional[str] = None) -> str:
         m = self.loaded.get(name) if name else next(iter(self.loaded.values()), None)
@@ -513,11 +636,12 @@ class ModelRegistry:
         if d.startswith("cuda:"):
             g = next((g for g in gpu_list() if g["index"] == int(d.split(":")[1])), None)
             return f"本機 GPU {d.split(':')[1]}" + (f" · {g['name']}" if g else "")
+        if d.startswith("vulkan:"):
+            g = next((g for g in self.llama_gpus() if f"vulkan:{g.name}" == d), None)
+            return f"本機{'內顯' if g and g.kind == 'igpu' else ' GPU'} · {g.description if g else d}（llama.cpp Vulkan，{m.get('gguf', 'GGUF')}）"
         return "本機 CPU" + ("（ONNX int8）" if type(m.get("engine")).__name__ == "OrtEngine" else "")
 
-    # ---------------------------------------------------------------- 模型資訊
     def max_len(self, name: str) -> Optional[int]:
-        """現在（或下次載入時）實際用的上下文長度。"""
         if name in self.loaded:
             return self.loaded[name]["engine"].max_len
         if self._is_remote(name):
@@ -525,21 +649,33 @@ class ModelRegistry:
         m = self.model_max_len(name)
         return min(m, DEFAULT_CTX) if m else None
 
+    def caps_of(self, name: str) -> Dict[str, Any]:
+        if self._is_remote(name):
+            return dict(self.remote_models[name].get("caps") or {})
+        return model_caps(self.models.get(name))
+
+    def tools_of(self, name: str) -> tuple:
+        return tools_of(self.caps_of(name))
+
+    def tool_protocol_of(self, name: str) -> Dict[str, Any]:
+        return tool_protocol_of(self.caps_of(name))
+
     def effective_ctx(self, name: str, ctx: int = 0) -> Optional[int]:
         m = self.model_max_len(name)
+        if self._is_remote(name):
+            return min(int(ctx), m) if ctx and m else (int(ctx) or None)
         want = int(ctx or 0) or DEFAULT_CTX
         return min(want, m) if m else (int(ctx) or None)
 
     def model_max_len(self, name: str) -> Optional[int]:
-        """模型本身支援的最大長度（config 的 max_position_embeddings）。"""
         if self._is_remote(name):
-            return self.remote_models[name].get("n_ctx")
+            return self.remote_models[name].get("ctx_max")
         try:
             from nslm.paths import resolve_checkpoint
             p = self.models[name]
             cfg = json.loads((resolve_checkpoint(p) / "config.json").read_text(encoding="utf-8"))
             return int(cfg.get("max_position_embeddings") or 0) or None
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     def info(self) -> List[Dict[str, Any]]:
@@ -551,7 +687,8 @@ class ModelRegistry:
             s = self.remotes.get(v["server"]) or {}
             out.append({"name": k, "label": v["model"], "kind": "remote", "server": s.get("name") or s.get("url", ""),
                         "server_id": v["server"], "note": f"在 {s.get('name') or ''}（{s.get('url', '')}）執行" + (f"：{v['device']}" if v.get("device") else ""),
-                        "loaded": k in self.loaded, "device": "remote", "ctx": v.get("n_ctx"), "chat": not v["model"].endswith("-Base")})
+                        "loaded": k in self.loaded, "device": "remote", "ctx": self.max_len(k), "ctx_max": v.get("ctx_max"),
+                        "chat": not v["model"].endswith("-Base")})
         return out
 
     def resolve(self, name: str) -> str:
@@ -578,7 +715,6 @@ class ModelRegistry:
         return self.toks[name]
 
     def _remote_tokenizer(self, name: str) -> Path:
-        """從遠端伺服器下載分詞器檔案（/nslm/files/<模型>/…）到 cache_dir；已經有就直接用。"""
         from urllib.parse import quote
 
         from .remote import http_json
@@ -598,15 +734,14 @@ class ModelRegistry:
         return d
 
     def unload(self, name: Optional[str] = None, reason: str = "") -> None:
-        """呼叫端要持有 GEN_LOCK（或確定沒有生成在跑）。"""
         for n in ([name] if name else list(self.loaded)):
             m = self.loaded.pop(n, None)
             if m is None:
                 continue
-            if hasattr(m.get("engine"), "close"):          # 遠端引擎：關掉 session（伺服器就能放掉這邊的 KV）
+            if hasattr(m.get("engine"), "close"):
                 try:
                     m["engine"].close()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             m.clear()
             self._log(f"卸載 {n}" + (f"（{reason}）" if reason else ""))
@@ -620,18 +755,16 @@ class ModelRegistry:
             pass
 
     def get(self, name: str, device: Optional[str] = None, allow_low_vram: bool = False, ctx: int = 0) -> Dict[str, Any]:
-        """呼叫端要持有 GEN_LOCK。只留這一個模型在記憶體裡。device：auto／cuda:N／cpu（遠端模型不看）。
-        本機 GPU 記憶體不夠、又沒有 allow_low_vram 時丟 NeedConfirm（前端問使用者要不要照樣載入）。"""
         name = self.resolve(name)
         with self._load_lock:
             remote = self._is_remote(name)
             dev = "remote" if remote else self._resolve_device(device)
             cur = self.loaded.get(name)
-            eff = None if remote else self.effective_ctx(name, ctx)
+            eff = self.effective_ctx(name, ctx)
             if cur is not None and cur.get("device") != dev:
                 self.unload(name, reason=f"改用 {dev}")
                 cur = None
-            if cur is not None and not remote and ctx and cur.get("ctx") != eff:
+            if cur is not None and ctx and cur.get("ctx") != eff:
                 self.unload(name, reason=f"上下文改成 {eff}")
                 cur = None
             if cur is None:
@@ -656,15 +789,21 @@ class ModelRegistry:
                     from .remote import HttpEngine
                     v = self.remote_models[name]
                     s = self.remotes.get(v["server"]) or {}
-                    engine = HttpEngine(s["url"], model=v["model"], api_key=s.get("api_key"), timeout=180)
+                    engine = HttpEngine(s["url"], model=v["model"], api_key=s.get("api_key"), timeout=180, n_ctx=eff)
                 elif dev == "cpu":
                     engine = self._cpu_engine(name, eff)
+                elif dev.startswith("vulkan:"):
+                    engine = self._gguf_engine(name, dev, eff)
                 else:
                     engine = load_engine(self.models[name], backend="auto", device=dev, threads=2, max_len=eff, spin=True)
                 tok = self.tokenizer(name)
                 self.loaded[name] = {"name": name, "engine": engine, "tok": tok, "session": ChatSession(engine, tok),
-                                     "think_effort": (not remote) and supports_think_effort(self.models.get(name)),
-                                     "device": dev, "remote": self.remote_models[name]["server"] if remote else None, "ctx": eff}
+                                     "think_effort": bool(self.caps_of(name).get("think_effort")) if remote
+                                     else supports_think_effort(self.models.get(name)),
+                                     "tools": self.tools_of(name),
+                                     **self.tool_protocol_of(name),
+                                     "device": dev, "remote": self.remote_models[name]["server"] if remote else None, "ctx": eff,
+                                     **({"gguf": engine.precision} if dev.startswith("vulkan:") else {})}
                 self._warmup(engine)
                 self._log(f"載入 {name}（{dev}，{time.perf_counter() - t0:.1f} 秒）")
         self.last_used = time.time()
@@ -672,12 +811,11 @@ class ModelRegistry:
 
     @staticmethod
     def _warmup(engine) -> None:
-        """第一次生成時 CUDA 要初始化 kernel 與記憶體配置，速度會慢很多：載入後先跑一小段再清掉。"""
         try:
             engine.feed(list(range(10, 42)))
             for t in range(16):
                 engine.feed([100 + t])
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         engine.reset()
 
@@ -700,7 +838,6 @@ class ModelRegistry:
 
 
 def find_tokenizer(model_path: Path) -> Path:
-    """模型資料夾（ONNX 匯出會附 tokenizer）→ 訓練輸出的 run_config.json → 預設 tokenizer。"""
     from nslm.paths import TOKENIZER, repo_path
     for d in (model_path, model_path.parent):
         if (d / "tokenizer.json").exists() and (d / "tokenizer_config.json").exists():
@@ -716,18 +853,12 @@ def find_tokenizer(model_path: Path) -> Path:
     return TOKENIZER
 
 
-# ----------------------------------------------------------------------------- 上下文用量
-# 推理強度 → 思考長度上限（token）。2026-11-14 實測（上限 512）：正常的思考只有 45–60 token（p90 約 80），
-# 訓練資料的思考也都在 200 以內；但 r3 有 6%、r4 有 12% 的思考「停不下來」，一路寫到額度用完，又長又離題。
-# 上限放到 256／512 並不會想得更好，只是讓失控的思考拖更久 → 收到學過的範圍內（原本是 64／128／256／512）。
-EFFORTS = {"low": 48, "mid": 80, "high": 120, "max": 160}
-# 2026-11-23 起：用推理強度訓練的模型（supports_think_effort）不再用上面的換算當截斷線——強度寫進提示（[模式] 的「推理強度」），
-# 思考只有一個硬上限 THINK_HARD_CAP（4096，65536 上下文的 1/16），失控的重複由 FSM 的迴圈看門狗收尾。
-# 上面的換算只留給舊模型（r4 以前）：它們沒學過強度、思考也只學過 200 token 以內。
+from nslm.protocol.render import THINK_BUDGET as _THINK_BUDGET
+
+EFFORTS = dict(_THINK_BUDGET)
 
 
 def context_usage(tok, req: ChatRequest, max_len: Optional[int] = None) -> Dict[str, Any]:
-    """這次請求送進模型前的上下文用量，拆成：角色卡與系統指示、記憶與情境、對話（含這則訊息）。輸入框下方的圓環用。"""
     from nslm.protocol.render import generation_prompt, render_message, render_system
 
     def n(text: str) -> int:
@@ -743,30 +874,22 @@ def context_usage(tok, req: ChatRequest, max_len: Optional[int] = None) -> Dict[
     return {"system": system, "memory": memory, "chat": conv, "total": system + memory + conv, "max": max_len}
 
 
-# ----------------------------------------------------------------------------- 生成
 GEN_LOCK = threading.Lock()
 
 
 class _Stop(Exception):
-    pass
+    cancel = True
 
 
 def _usage_or_none(model: Dict[str, Any], req: ChatRequest, max_len: int) -> Optional[Dict[str, Any]]:
     try:
         return context_usage(model["tok"], req, max_len)
-    except Exception:  # noqa: BLE001 — 只是顯示用，算不出來就不顯示
+    except Exception:
         return None
 
 
 def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, default_max: int = 320,
-                 batch_seconds: float = 0.04, tools: Any = None) -> Iterator[Dict[str, Any]]:
-    """產生事件：{"t": "think"|"text", "d": 片段}、最後 {"t": "done", ...} 或 {"t": "error", "msg"}。stop 設了就盡快停。
-
-    推論端防護（runtime/guard.py）一律開著：生成前命中就不交給模型、直接回固定的安全回覆（stats.guard 記是哪一種）；
-    生成後談到自傷卻沒有求助資源，就在回覆後面補一句（stats.guard_post）。
-
-    tools：nslm.runtime.tools.ToolRegistry。req.tools 開著而且有給登錄時走工具模式（runtime.agent）：
-    事件多一種 {"t": "tool", "name", "label", "risk", "result", "undo"}（介面顯示「想起了」「記住了」）。"""
+                 batch_seconds: float = 0.04, tools: Any = None, conv: Any = None) -> Iterator[Dict[str, Any]]:
     import numpy as np
     from .guard import post_check, pre_check
     hit = pre_check(req.message, [m["content"] for m in req.history if m["role"] == "user"], req.card)
@@ -780,10 +903,9 @@ def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, de
     events: "queue.Queue" = queue.Queue()
 
     def worker():
-        """背景執行緒的外層：裡面不管出什麼錯，都一定送出錯誤事件與結束訊號，串流不會卡住等不到結尾。"""
         try:
             _work()
-        except BaseException as e:  # noqa: BLE001
+        except BaseException as e:
             events.put({"t": "error", "msg": f"生成失敗：{type(e).__name__}：{e}"})
         finally:
             events.put(None)
@@ -792,37 +914,37 @@ def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, de
         with GEN_LOCK:
             try:
                 if hasattr(reg, "resolve") and reg.resolve(req.model) not in reg.loaded:
-                    events.put({"t": "status", "msg": "loading"})        # 前端顯示「正在載入模型…」
+                    events.put({"t": "status", "msg": "loading"})
                     if isinstance(reg, ModelRegistry) and reg.needs_cpu_export(req.model, req.device or None):
-                        events.put({"t": "status", "msg": "exporting"})  # 第一次用 CPU：先轉成 ONNX int8
+                        events.put({"t": "status", "msg": "exporting"})
                 if isinstance(reg, ModelRegistry):
                     model = reg.get(req.model, device=req.device or None, allow_low_vram=req.allow_low_vram, ctx=req.ctx)
-                else:                                                # 測試用的假登錄
+                else:
                     model = reg.get(req.model)
-            except NeedConfirm as e:                                 # 例如 GPU 記憶體不夠：交給使用者決定，不直接擋
+            except NeedConfirm as e:
                 events.put({"t": "confirm", **e.info})
                 events.put(None)
                 return
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 events.put({"t": "error", "msg": f"模型載入失敗：{e}"})
                 events.put(None)
                 return
             t0 = time.perf_counter()
             first = [0.0]
             if req.tools and tools is not None:
-                _agent_worker(model, req, tools, stop, events, default_max, t0, reg, post_check)
+                _agent_worker(model, req, tools, stop, events, default_max, t0, reg, post_check, conv)
                 events.put(None)
                 return
             s, eng = model["session"], model["engine"]
             owner = model.get("owner")
-            if owner is not None and owner is not s:  # 引擎剛被工具模式的 Session 用過：KV 不是這邊的，從頭來
+            if owner is not None and owner is not s:
                 s.cache = []
                 eng.reset()
             model["owner"] = s
             s.persona, s.user_nickname, s.system = req.card, req.user_nickname, req.system
             s.enable_thinking, s.enable_adult, s.gen = req.thinking, req.adult, gen_config(req.gen, default_max)
             apply_think_effort(s, model, req)
-            if req.thinking:                    # 回覆的額度和思考分開算：以前思考用掉整個 max_new_tokens 時會完全沒有回覆
+            if req.thinking:
                 s.gen.max_new_tokens += s.gen.max_think_tokens
             s.rng = np.random.default_rng()
             s.messages = req.context_messages()
@@ -846,6 +968,12 @@ def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, de
                 add = post_check(req.message, res.final_text, req.card)
                 if add:
                     events.put({"t": "text", "d": add})
+                if conv is not None:
+                    from . import harness
+                    for hev in harness.finish(req, conv, {"context_tokens": eng.pos, "gen_tokens": n, "stop_reason": res.stop_reason,
+                                                          "model": model["name"]}, res.final_text + (add or ""), (),
+                                              max_len=eng.max_len, reasoning=getattr(res, "reasoning", "") or ""):
+                        events.put(hev)
                 events.put({"t": "done", "text": res.final_text + (add or ""), "stats": {
                     "tokens": n, "think_tokens": res.think_tokens, "seconds": round(dt, 2), "ttft": round(ttft, 2),
                     "tps": round(max(n - 1, 1) / max(t1 - (first[0] or t0), 1e-6), 1), "reused": getattr(s, "last_reused", 0),
@@ -854,7 +982,7 @@ def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, de
                     "errors": [str(x) for x in (res.errors or [])], "guard_post": bool(add)}})
             except _Stop:
                 s.messages = s.messages[:-1]
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 events.put({"t": "error", "msg": f"生成失敗：{e}"})
         events.put(None)
 
@@ -863,7 +991,7 @@ def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, de
         ev = events.get()
         if ev is None:
             return
-        if ev["t"] in ("think", "text"):             # 合併相鄰的同類型片段：一批約 40 毫秒
+        if ev["t"] in ("think", "text"):
             deadline = time.perf_counter() + batch_seconds
             pending = [ev]
             done = False
@@ -887,12 +1015,15 @@ def stream_reply(reg: ModelRegistry, req: ChatRequest, stop: threading.Event, de
 
 
 def _agent_worker(model, req: ChatRequest, registry, stop: threading.Event, events: "queue.Queue", default_max: int, t0: float,
-                  reg, post_check) -> None:
-    """工具模式的一輪（在 GEN_LOCK 裡、背景執行緒）。結果和一般模式同樣的事件格式。"""
-    from .agent import run_turn
+                  reg, post_check, conv: Any = None) -> None:
+    from . import harness
     from .engine import ContextFull
     first = [0.0]
-    registry.take_log()
+    for rec in registry.take_log():
+        if rec.by_user:
+            events.put({"t": "tool", "name": rec.name, "label": rec.label, "risk": rec.risk, "args": rec.args,
+                        "result": rec.result[:200], "undo": None, "by_user": True})
+    registry.confirm = tool_confirmer(events, stop)
 
     def on_event(ev):
         if stop.is_set():
@@ -903,52 +1034,68 @@ def _agent_worker(model, req: ChatRequest, registry, stop: threading.Event, even
             events.put({"t": "think", "d": ev.data["text"]})
         elif ev.type == "text_delta":
             events.put({"t": "text", "d": ev.data["text"]})
+        elif ev.type == "tool_call":
+            events.put({"t": "tool_start", "name": ev.data.get("name"), "args": ev.data.get("args") or {}})
         elif ev.type == "tool_result":
-            rec = registry.log[-1] if registry.log else None
-            events.put({"t": "tool", "name": ev.data.get("name"), "label": rec.label if rec else "",
-                        "risk": rec.risk if rec else "", "args": rec.args if rec else {},
-                        "result": str(ev.data.get("result", ""))[:200], "undo": rec.undo if rec else None})
+            rec = next((r for r in reversed(registry.log) if r.name == ev.data.get("name")), None)
+            tool = registry.tools.get(str(ev.data.get("name")))
+            events.put({"t": "tool", "name": ev.data.get("name"), "label": rec.label if rec else (tool.label if tool else ""),
+                        "risk": rec.risk if rec else (tool.risk if tool else ""), "args": rec.args if rec else {},
+                        "result": str(ev.data.get("result", ""))[:200], "undo": rec.undo if rec else None,
+                        **({"sub": True} if ev.data.get("sub") else {})})
 
     try:
         g = gen_config(req.gen, default_max)
-        if req.thinking and model.get("think_effort"):      # 用推理強度訓練的模型：思考只有硬上限（強度在 system 區塊）
-            from nslm.protocol.render import THINK_HARD_CAP
-            g.max_think_tokens = THINK_HARD_CAP
-        out = run_turn(model, req, registry, g, on_event, True)
+        from nslm.protocol.render import think_budget
+        g.max_think_tokens = think_budget(req.think_effort)
+        out = harness.run(model, req, registry, g, on_event, True)
     except _Stop:
         return
     except ContextFull as e:
         events.put({"t": "error", "msg": f"這段對話太長了，請開新對話（{e}）"})
         return
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         events.put({"t": "error", "msg": f"生成失敗：{e}"})
         return
     res, st, sess = out["result"], out["stats"], out["session"]
     t1 = time.perf_counter()
-    add = post_check(req.message, res.final_text, req.card)
+    text = out["text"]
+    add = post_check(req.message, text, req.card)
     if add:
         events.put({"t": "text", "d": add})
     reg.last_used = time.time()
-    n = res.gen_tokens
-    events.put({"t": "done", "text": res.final_text + (add or ""), "stats": {
-        "tokens": n, "think_tokens": res.think_tokens, "seconds": round(t1 - t0, 2), "ttft": round(((first[0] or t1) - t0), 2),
+    n = st.get("gen_tokens") or res.gen_tokens
+    log = registry.take_log()
+    compacted = False
+    if conv is not None:
+        st["model"] = model["name"]
+        for hev in harness.finish(req, conv, st, text + (add or ""), log, max_len=sess.engine.max_len,
+                                  reasoning=out.get("reasoning") or "", summarize=harness.model_summarizer(model, req.card)):
+            compacted = compacted or hev.get("t") == "compact"
+            events.put(hev)
+    events.put({"t": "done", "text": text + (add or ""), "stats": {
+        "tokens": n, "think_tokens": st.get("think_tokens", res.think_tokens), "seconds": round(t1 - t0, 2),
+        "ttft": round(((first[0] or t1) - t0), 2),
         "tps": round(st.get("tok_s") or 0.0, 1), "reused": out["reused"], "stop": res.stop_reason,
-        "ctx": [st.get("context_tokens", 0), sess.engine.max_len], "model": model["name"], "ctx_parts": None,
+        "ctx": [st.get("context_tokens", 0), sess.engine.max_len], "model": model["name"], "ctx_parts": sess.context_parts(),
         "errors": [], "guard_post": bool(add), "engine": "session", "rebuilt": out["rebuilt"],
-        "tools": [{"name": r.name, "label": r.label, "risk": r.risk, "undo": r.undo} for r in registry.take_log()],
-        "interventions": st.get("interventions", 0)}})
+        "tools": [{"name": r.name, "label": r.label, "risk": r.risk, "undo": r.undo} for r in log],
+        "interventions": st.get("interventions", 0), "passes": out["passes"],
+        **({"forced": req.force[0]} if req.force else {})}})
+    if compacted:
+        model["agent"] = None
+        return
     try:
-        sess.idle()                                 # 空檔整理：拿掉這一輪的時間與召回、預先餵入下一輪的開頭
-    except Exception:  # noqa: BLE001
+        if model.get("agent") is not None:
+            sess.idle()
+    except Exception:
         model["agent"] = None
 
 
-# ----------------------------------------------------------------------------- 角色卡（存在伺服器上，手機、其他電腦也看得到）
 _SAFE_ID = re.compile(r"[^0-9A-Za-z_\-一-鿿]+")
 
 
 def card_entry(cid: str, v2: Dict[str, Any], builtin: bool = False) -> Dict[str, Any]:
-    """角色卡 v2 → 前端與推論用的一筆：card＝編好的六欄（模型看到的），v2＝原始結構（編輯用），另附開場白、簡介、檢查結果。"""
     from nslm import cards as C
     rep = C.validate(v2)
     meta = v2.get("meta") or {}
@@ -958,8 +1105,6 @@ def card_entry(cid: str, v2: Dict[str, Any], builtin: bool = False) -> Dict[str,
 
 
 class CardStore:
-    """webui/cards/ 底下的角色卡（NSLM 角色卡 v2 的 YAML；舊的 v1 JSON 也讀得懂，下次儲存時改存成 YAML，舊檔改名 .json.bak）。"""
-
     EXTS = (".yaml", ".yml", ".json")
 
     def __init__(self, folder: Path):
@@ -968,7 +1113,7 @@ class CardStore:
 
     def _files(self) -> Dict[str, Path]:
         out: Dict[str, Path] = {}
-        for ext in reversed(self.EXTS):                    # 同名時 YAML 優先
+        for ext in reversed(self.EXTS):
             for p in sorted(self.dir.glob(f"*{ext}")):
                 out[p.stem] = p
         return out
@@ -980,7 +1125,7 @@ class CardStore:
             return None
         try:
             v2 = C.load(p)
-        except Exception:  # noqa: BLE001  壞掉的檔案不要讓整個清單掛掉
+        except Exception:
             return None
         return v2 if v2.get("name") else None
 
@@ -993,7 +1138,6 @@ class CardStore:
         return out
 
     def save(self, cid: str, card: Dict[str, Any]) -> str:
-        """card：v2（或 v1 六欄，會先轉成 v2）。驗證有錯就丟 CardError。"""
         from nslm import cards as C
         v2 = C.normalize(card)
         rep = C.validate(v2)

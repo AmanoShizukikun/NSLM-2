@@ -1,5 +1,3 @@
-"""取樣：溫度、top-k、top-p、重複懲罰，以及協定要求的禁用 token（關閉的通道在取樣層就不可能出現）。"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,11 +16,11 @@ class GenConfig:
     repetition_window: int = 64
     max_think_tokens: int = 96
     seed: Optional[int] = None
+    decide_temperature: Optional[float] = None
 
 
 def sample_next(logits: np.ndarray, rng: np.random.Generator, cfg: GenConfig, recent: Iterable[int] = (),
                 banned: Iterable[int] = (), allowed: Optional[np.ndarray] = None) -> int:
-    """allowed：布林遮罩 [vocab]（nslm.runtime.fsm 的受限解碼）；不在遮罩裡的 token 機率歸零。"""
     x = np.asarray(logits, dtype=np.float64).copy()
     banned = list(banned)
     if banned:
@@ -44,7 +42,7 @@ def sample_next(logits: np.ndarray, rng: np.random.Generator, cfg: GenConfig, re
     p /= p.sum()
     if cfg.top_p < 1.0:
         order = np.argsort(-p)
-        keep = np.cumsum(p[order]) - p[order] < cfg.top_p      # 至少保留機率最高的一個
+        keep = np.cumsum(p[order]) - p[order] < cfg.top_p
         q = np.zeros_like(p)
         q[order[keep]] = p[order[keep]]
         p = q / q.sum()

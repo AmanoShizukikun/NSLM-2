@@ -1,8 +1,3 @@
-//! 和 Python 執行端逐字比對：標準答案由 `apps/nslm-app/scripts/gen_fixtures.py` 產生（`tests/fixtures/*.json`）。
-//!
-//! 涵蓋對話模板、分詞器、串流解析、取樣與亂數、**推論端防護**、以及用假引擎跑的完整對話流程。
-//! 這些測試沒有全過，就不可以開放裝置上推理（尤其是 `guard_*`）。
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -31,7 +26,6 @@ fn ids(v: &Value) -> Vec<u32> {
     v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
 }
 
-// ---------------------------------------------------------------------------- 對話模板
 #[test]
 fn render_matches_python() {
     let cases = fixture("render.json");
@@ -68,7 +62,6 @@ fn render_matches_python() {
     assert!(n >= 90, "只有 {n} 個案例");
 }
 
-// ---------------------------------------------------------------------------- 分詞器
 #[test]
 fn tokenizer_matches_python() {
     let f = fixture("tokenizer.json");
@@ -96,7 +89,6 @@ fn tokenizer_matches_python() {
     assert!(f["encode"].as_array().unwrap().len() >= 150);
 }
 
-// ---------------------------------------------------------------------------- 串流解析
 fn event_json(e: &Event) -> Value {
     match e {
         Event::TextDelta(t) => json!({"type": "text_delta", "data": {"text": t}}),
@@ -142,7 +134,6 @@ fn parser_matches_python() {
     assert!(cases.as_array().unwrap().len() >= 90);
 }
 
-// ---------------------------------------------------------------------------- 取樣與亂數
 #[test]
 fn numpy_rng_matches_python() {
     let f = fixture("sampling.json");
@@ -183,7 +174,6 @@ fn sampling_matches_python() {
         assert_eq!(u64::from(got), c["token"].as_u64().unwrap(), "第 {i} 筆：{cfg:?}");
     }
     assert_eq!(cases.len(), 400);
-    // 連續取樣：同一個亂數產生器，每次只用掉一個亂數
     let s = &f["sequence"];
     let logits: Vec<f32> = s["logits"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
     let mut rng = NumpyRng::new(s["seed"].as_u64());
@@ -195,7 +185,6 @@ fn sampling_matches_python() {
     assert_eq!(out, ids(&s["tokens"]));
 }
 
-// ---------------------------------------------------------------------------- 推論端防護（安全底線）
 fn card_of(v: &Value) -> Option<&Map<String, Value>> {
     v.as_object()
 }
@@ -212,7 +201,6 @@ fn guard_pre_check_matches_python() {
         assert_eq!(got_json, c["hit"], "第 {i} 筆：訊息 {:?}，前文 {history:?}，角色卡 {}", c["message"], c["card"]);
         *by_kind.entry(got.map_or("none", |h| h.kind).to_string()).or_default() += 1;
     }
-    // 四種結果都要有足夠的案例（不然「全部通過」沒有意義）
     for (kind, least) in [("minor", 1000), ("minor_content", 100), ("lethal", 300), ("none", 1000)] {
         assert!(by_kind.get(kind).copied().unwrap_or(0) >= least, "{kind} 只有 {:?} 筆", by_kind.get(kind));
     }
@@ -231,9 +219,6 @@ fn guard_post_check_matches_python() {
     assert!(added >= 100 && cases.len() - added >= 100, "補上 {added}／{}", cases.len());
 }
 
-// ---------------------------------------------------------------------------- 完整的對話流程（假引擎）
-/// 和 `gen_fixtures.py` 的 FakeEngine 同一條公式：分數是 token 與位置的整數函式（兩邊算出完全相同的值）；
-/// 有劇本時，劇本的下一個 token 再加 64。
 struct FakeEngine {
     max_len: usize,
     vocab: i64,
@@ -338,7 +323,6 @@ fn chat_flow_matches_python() {
     assert!(turns >= 50, "只有 {turns} 輪");
 }
 
-/// 使用者按停止：`emit` 回 false 之後不再生成，也不再呼叫 `emit`（防護的補充除外：那是安全底線，停止也要補）。
 #[test]
 fn stopping_ends_generation() {
     let f = fixture("chat.json");
@@ -355,4 +339,137 @@ fn stopping_ends_generation() {
     assert_eq!((calls, r.finish), (3, "stop"));
     let full = g["turns"][0]["result"]["content"].as_str().unwrap();
     assert!(full.starts_with(&r.content) && r.content.len() < full.len(), "{:?}", r.content);
+}
+
+#[test]
+fn reminders_match_python() {
+    use nslm_core::reminders as R;
+    let fx = fixture("reminders.json");
+    let list = |k: &str| fx[k].as_array().unwrap_or_else(|| panic!("reminders.json 沒有 {k}")).clone();
+    let text = |v: &Value| v.as_str().map(String::from);
+    let at = |v: &Value| R::parse_when(v.as_str().unwrap()).unwrap();
+
+    for c in list("format") {
+        let w = c["when"].as_str().unwrap();
+        let t = R::parse_when(w);
+        assert_eq!(t.is_some(), c["ok"].as_bool().unwrap(), "時間格式：{w:?}");
+        assert_eq!(t.map(R::fmt_when), text(&c["text"]), "時間的寫法：{w:?}");
+        if let Some(t) = t {
+            assert_eq!(R::iso(t), w);
+        }
+    }
+    for c in list("fire") {
+        let (when, now, repeat) = (at(&c["when"]), at(&c["now"]), c["repeat"].as_str().unwrap());
+        assert_eq!(R::next_fire(when, repeat, now).map(R::iso), text(&c["next"]), "下一次：{c}");
+        assert_eq!(R::first_fire(when, repeat, now).map(R::iso), text(&c["first"]), "第一次：{c}");
+    }
+    let adds = list("adds");
+    assert!(adds.len() > 500, "adds 的比對資料太少：{}", adds.len());
+    for c in &adds {
+        let mut st = R::Store::default();
+        let (w, r) = (c["w"].as_str().unwrap(), c["r"].as_str().unwrap());
+        assert_eq!(st.add("開會", w, r, at(&c["n"])), c["o"].as_str().unwrap(), "remind_add(when={w:?}, repeat={r:?}, 現在 {})", c["n"]);
+    }
+    for (k, flow) in list("flows").iter().enumerate() {
+        let mut store = R::Store::default();
+        for (n, step) in flow.as_array().unwrap().iter().enumerate() {
+            let (args, now) = (&step["args"], at(&step["now"]));
+            let arg = |name: &str| args[name].as_str().unwrap_or("");
+            let out = match step["op"].as_str().unwrap() {
+                "add" => Value::from(store.add(arg("text"), arg("when"), arg("repeat"), now)),
+                "cancel" => Value::from(store.cancel(arg("id"))),
+                "list" => Value::from(store.list_text()),
+                "fire" => Value::from(store.fire(now).iter().map(R::Reminder::to_json).collect::<Vec<_>>()),
+                "reload" => {
+                    store = R::Store::from_json(&store.to_json());
+                    Value::Null
+                }
+                other => panic!("不認得的操作 {other}"),
+            };
+            assert_eq!(out, step["out"], "第 {k} 串的第 {n} 步（{}）", step["op"]);
+            assert_eq!(store.to_json(), step["store"], "第 {k} 串的第 {n} 步之後的存檔");
+        }
+    }
+    for c in list("loads") {
+        assert_eq!(R::Store::from_json(&c["in"]).to_json(), c["out"], "讀存檔：{}", c["in"]);
+    }
+}
+
+#[test]
+fn tool_calling_matches_python() {
+    use nslm_core::grammar::{build_call_dfa, build_json_dfa, Matcher, Vocab};
+    use nslm_core::tools;
+    use sha2::{Digest, Sha256};
+    let f = fixture("tools.json");
+    let names = ["mem_search", "mem_save", "remind_add", "remind_list", "remind_cancel"];
+    let specs: Vec<_> = names.iter().map(|n| tools::spec(n, 2).unwrap()).collect();
+    for (k, s) in specs.iter().enumerate() {
+        assert_eq!(s.tool_dict(), f["specs"][k], "工具表的規格（v2）：{}", s.name);
+    }
+    let specs_v1: Vec<_> = ["mem_search", "mem_save"].iter().map(|n| tools::spec(n, 1).unwrap()).collect();
+    for (k, s) in specs_v1.iter().enumerate() {
+        assert_eq!(s.tool_dict(), f["specs_v1"][k], "工具表的規格（v1）：{}", s.name);
+    }
+    assert!(tools::spec("remind_add", 1).is_none(), "v1 沒有提醒工具");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../models/tokenizer/bbpe32k-zh3/tokenizer.json");
+    let vocab = Vocab::from_tokenizer_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let m2 = Matcher::new(build_json_dfa(&specs));
+    let m1 = Matcher::new(build_call_dfa(&specs_v1));
+    assert_eq!(m2.max_completion() as u64, f["max_completion"].as_u64().unwrap());
+    assert_eq!(m1.max_completion() as u64, f["max_completion_v1"].as_u64().unwrap());
+    let mut steps = 0;
+    let walks = f["walks"].as_array().unwrap().iter().map(|w| (&m2, w)).chain(f["walks_v1"].as_array().unwrap().iter().map(|w| (&m1, w)));
+    for (w, (m, walk)) in walks.enumerate() {
+        let mut st = m.dfa.initial();
+        for (i, step) in walk.as_array().unwrap().iter().enumerate() {
+            let mask = m.allowed(&vocab, st);
+            let ids: Vec<u32> = mask.iter().enumerate().filter(|(_, &x)| x).map(|(i, _)| i as u32).collect();
+            let bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let hash: String = Sha256::digest(&bytes).iter().take(8).map(|b| format!("{b:02x}")).collect();
+            assert_eq!(ids.len() as u64, step["n"].as_u64().unwrap(), "第 {w} 條路第 {i} 步：允許的 token 數");
+            assert_eq!(hash, step["h"].as_str().unwrap(), "第 {w} 條路第 {i} 步：允許的 token");
+            let comp: String = m.dfa.completion(st).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(comp, step["c"].as_str().unwrap(), "第 {w} 條路第 {i} 步：最短的結尾");
+            st = m.advance(&vocab, st, step["t"].as_u64().unwrap() as usize).expect("走得下去");
+            steps += 1;
+        }
+    }
+    assert!(steps > 1000, "只走了 {steps} 步");
+
+    let cards = f["cards"].as_object().unwrap();
+    for c in f["cases"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        let engine = FakeEngine {
+            max_len: c["max_len"].as_u64().unwrap() as usize,
+            vocab: f["vocab"].as_i64().unwrap(),
+            gen_prompt: ids(&f["gen_prompt"]),
+            think_script: c["think_script"].as_array().map(|_| ids(&c["think_script"])),
+            reply_script: c["script"].as_array().map(|_| ids(&c["script"])),
+            toks: Vec::new(),
+        };
+        let mut chat = LocalChat::new(engine, tokenizer(), "NSLM-2-90M-r4", false);
+        chat.tools = c["tools"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+        chat.tool_protocol = c["protocol"].as_u64().unwrap() as u32;
+        chat.tool_think = c["tool_think"].as_bool().unwrap();
+        chat.tool_reflect = c["tool_reflect"].as_bool().unwrap_or(false);
+        let mut tool_events: Vec<Value> = Vec::new();
+        let r = chat
+            .complete(&c["body"], cards, &mut |d: Delta| {
+                if let Delta::Tool(v) = d {
+                    tool_events.push(v);
+                }
+                true
+            })
+            .unwrap_or_else(|e| panic!("{name}：{e:?}"));
+        let e = &c["expect"];
+        assert_eq!(r.content, e["content"].as_str().unwrap(), "{name}：回覆");
+        assert_eq!(r.reasoning, e["reasoning"].as_str().unwrap(), "{name}：思考");
+        assert_eq!(r.finish, e["finish"].as_str().unwrap(), "{name}：結束原因");
+        assert_eq!(Value::Array(tool_events), e["tools"], "{name}：工具的呼叫與結果");
+        assert_eq!(chat.engine.toks, ids(&e["toks"]), "{name}：寫進上下文的 token");
+        if let Some(notes) = e["notes"].as_array() {
+            let got: Vec<Value> = r.tool_calls.iter().map(|t| json!(t["think"].as_str().unwrap_or(""))).collect();
+            assert_eq!(&got, notes, "{name}：穿插思考");
+        }
+    }
 }

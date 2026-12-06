@@ -1,8 +1,3 @@
-"""單篇文件清理：正規化、台灣分數、選擇性在地化、PII 遮罩、品質過濾。
-
-設計：每個函式都是純函式，給多行程工作者使用；昂貴的 OpenCC 只在需要時執行。
-"""
-
 from __future__ import annotations
 
 import re
@@ -27,7 +22,6 @@ CN_MARKERS = ["視頻", "軟件", "網絡", "信息", "質量", "內存", "默�
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TW_MOBILE = re.compile(r"(?<!\d)09\d{2}[-\s]?\d{3}[-\s]?\d{3}(?!\d)")
-_TW_LANDLINE = re.compile(r"(?<!\d)\(?0\d{1,2}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)")
 _TW_ID = re.compile(r"(?<![A-Za-z0-9])[A-Z][12]\d{8}(?!\d)")
 _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 
@@ -35,11 +29,6 @@ _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 @lru_cache(maxsize=1)
 def _s2twp():
     return opencc.OpenCC("s2twp")
-
-
-@lru_cache(maxsize=1)
-def _t2s():
-    return opencc.OpenCC("t2s")
 
 
 def normalize(text: str) -> str:
@@ -50,14 +39,13 @@ def normalize(text: str) -> str:
 
 
 def tw_score(text: str, url: str = "") -> Tuple[int, int, int]:
-    """回傳（台灣用語數、中國用語數、是否 .tw 網域）。"""
     tw = sum(text.count(w) for w in TW_MARKERS)
     cn = sum(text.count(w) for w in CN_MARKERS)
     host = re.sub(r"^https?://", "", url or "").split("/")[0].lower()
     return tw, cn, int(host.endswith(".tw"))
 
 
-_TAI = ""  # 「台」是台灣常用寫法，s2twp 會改成「臺」；轉換前先保護起來
+_TAI = ""
 
 
 def _s2twp_keep_tai(text: str) -> str:
@@ -65,7 +53,6 @@ def _s2twp_keep_tai(text: str) -> str:
 
 
 def simplified_ratio(text: str, sample: int = 2000) -> float:
-    """取前 sample 個 CJK 字，計算 s2twp 會改動的比例：簡體字形或中國用語越多越高；純台灣繁體接近 0。"""
     cjk = "".join(_CJK.findall(text[: sample * 3]))[:sample]
     if not cjk:
         return 0.0
@@ -113,7 +100,6 @@ def mask_pii(text: str) -> Tuple[str, int]:
 
 
 def quality_ok(text: str, lang: str) -> Optional[str]:
-    """回傳拒收原因或 None。"""
     if len(text) < 50:
         return "too_short"
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
@@ -137,7 +123,6 @@ def quality_ok(text: str, lang: str) -> Optional[str]:
 
 
 def process(text: str, lang: str, url: str = "", localize_mode: str = "auto") -> Tuple[Optional[str], Dict]:
-    """完整處理一篇；回傳（處理後文字或 None、資訊 dict）。"""
     t = normalize(text)
     info: Dict = {}
     if lang.startswith("zh"):
@@ -155,6 +140,5 @@ def process(text: str, lang: str, url: str = "", localize_mode: str = "auto") ->
 
 
 def tw_bucket(info: Dict) -> int:
-    """0–3：越高越像台灣本地文本（給 decay 階段加權用）。"""
     score = info.get("tw", 0) - 2 * info.get("cn", 0) + 3 * info.get("tw_domain", 0)
     return 0 if score < 0 else 1 if score < 2 else 2 if score < 5 else 3

@@ -1,11 +1,3 @@
-//! 輸出串流的解析與取樣約束（`src/nslm/protocol/parser.py` 的移植）。
-//!
-//! - 只用 token ID 判斷通道：模型或使用者用「一般文字」寫出的 `<|act_start|>` 永遠只是文字。
-//! - `banned_ids()`／`forced_id()` 給取樣層做遮罩：關閉的通道在取樣時就不可能出現。
-//! - 截斷、重複、沒開的通道、控制 token 外洩都回報錯誤碼，內容不會混進最後的文字。
-//!
-//! 沒有移植的：`validate_action`（要技能清單與場景物件；應用程式和開發板伺服器一樣不開動作通道）。
-
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -34,7 +26,6 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionIntent {
     pub skill: String,
-    /// 參數（照出現的順序）
     pub args: Vec<(String, String)>,
 }
 
@@ -52,7 +43,6 @@ pub struct ParseResult {
 
 const RESERVED_ARG_NAMES: [&str; 5] = ["session_id", "turn_id", "action_id", "user_id", "timestamp"];
 
-/// `skill(k=v,...)` → 動作；`none`／`none()` → `Ok(None)`；格式錯誤 → `Err("invalid_action")`。
 pub fn parse_action(raw: &str) -> Result<Option<ActionIntent>, String> {
     static ACTION: OnceLock<Regex> = OnceLock::new();
     static ARG: OnceLock<Regex> = OnceLock::new();
@@ -79,7 +69,6 @@ pub fn parse_action(raw: &str) -> Result<Option<ActionIntent>, String> {
     Ok(Some(ActionIntent { skill, args }))
 }
 
-/// 串流解析器。`decode`：token ID 串 → 文字（分詞器的 decode）。
 pub struct StreamParser<D: Fn(&[u32]) -> String> {
     decode: D,
     enable_thinking: bool,
@@ -125,16 +114,14 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
         };
         let mut ignored = Vec::new();
         for &t in prefilled {
-            p.control(t, &mut ignored); // 生成提示已經預填的控制 token
+            p.control(t, &mut ignored);
         }
         p
     }
 
-    // ---------- 取樣層的約束 ----------
-    /// 這一步一定要是哪個 token（沒有就 None）。
     pub fn forced_id(&self) -> Option<u32> {
         if self.state == THINK && self.think.len() >= self.max_think_tokens {
-            return Some(tokens::THINK_END); // 思考額度用完：強制關閉
+            return Some(tokens::THINK_END);
         }
         if self.state == AFTER_THINK && self.enable_actions && !self.seen_act {
             return Some(tokens::ACT_START);
@@ -145,7 +132,6 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
         None
     }
 
-    /// 這一步不可以出現的控制 token（由小到大）。
     pub fn banned_ids(&self) -> Vec<u32> {
         let mut allowed: Vec<u32> = Vec::new();
         match self.state {
@@ -168,7 +154,6 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
         (0..tokens::NUM_RESERVED_IDS).filter(|t| !allowed.contains(t)).collect()
     }
 
-    // ---------- 串流 ----------
     pub fn feed(&mut self, tid: u32) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.state == DONE {
@@ -180,7 +165,7 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
             return ev;
         }
         match self.state {
-            Q_THINK | Q_ACT => return ev, // 隔離區的內容直接丟掉，不進最後的文字
+            Q_THINK | Q_ACT => return ev,
             THINK => {
                 self.think.push(tid);
                 if self.think.len() > self.max_think_tokens {
@@ -198,7 +183,7 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
             }
             START | AFTER_THINK => {
                 if self.enable_actions && !self.seen_act {
-                    self.err("missing_action_block", &mut ev); // 當成沒有動作，繼續當一般文字
+                    self.err("missing_action_block", &mut ev);
                     self.seen_act = true;
                     self.act_closed = true;
                 }
@@ -269,7 +254,6 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
                 _ => self.err("unexpected_control:act_end", ev),
             },
             _ => {
-                // im_start、工具、多模態、reserved、pad：出現在輸出就是外洩
                 let name = control_tokens().get(tid as usize).cloned().unwrap_or_else(|| tid.to_string());
                 self.err(&format!("control_token_leak:{name}"), ev);
                 self.state = DONE;
@@ -282,7 +266,7 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
     fn delta(&mut self, think: bool, ev: &mut Vec<Event>) {
         let text = (self.decode)(if think { &self.think } else { &self.text });
         if text.ends_with('\u{FFFD}') {
-            return; // UTF-8 還沒完整（BBPE 的半個中文字），先不送
+            return;
         }
         let prev = if think { &mut self.emitted_think } else { &mut self.emitted_text };
         if text.len() > prev.len() && text.starts_with(prev.as_str()) {
@@ -313,7 +297,7 @@ impl<D: Fn(&[u32]) -> String> StreamParser<D> {
         if let Some(raw) = &action_raw {
             match parse_action(raw) {
                 Ok(a) => action = a,
-                Err(code) => self.errors.push(code), // 無效的動作一律當成沒有動作
+                Err(code) => self.errors.push(code),
             }
         }
         ParseResult {

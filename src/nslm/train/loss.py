@@ -1,9 +1,3 @@
-"""分塊融合 Linear＋Cross-Entropy（移植自 v2.0.0 的 ChunkedCrossEntropyFunction，加上每個 token 的權重）。
-
-不物化 (N, vocab) 的完整 logits；前向時就算好 hidden 與 LM head 的梯度，反向只乘上上游梯度。
-權重 w_i 用於 SFT 的分通道 loss（第 8.6 節）；預訓練時 w_i = 1（label = -100 的位置權重 0）。
-"""
-
 from __future__ import annotations
 
 import torch
@@ -33,7 +27,6 @@ class _ChunkedCE(torch.autograd.Function):
             denom = tw.sum().clamp_min(1e-6)
             loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
             nll_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
-            # 預先算好的梯度一律存 fp32：fp16 下它們只有 ~1e-6，會落入次正規數；要等反向乘上 loss scale 後才轉回輸入 dtype
             g_h = torch.empty(hidden.shape, dtype=torch.float32, device=hidden.device) if need_h else None
             g_w = torch.zeros(weight.shape, dtype=torch.float32, device=weight.device) if need_w else None
             for s in range(0, h.shape[0], chunk):
@@ -48,7 +41,7 @@ class _ChunkedCE(torch.autograd.Function):
                     continue
                 d = torch.softmax(logits, dim=-1)
                 d.scatter_add_(1, lab.clamp_min(0).unsqueeze(1), d.new_full((e - s, 1), -1.0))
-                d.mul_(tw[s:e].unsqueeze(1))          # 先不除以 denom：保持在 fp16 的正常範圍，矩陣乘法後再除
+                d.mul_(tw[s:e].unsqueeze(1))
                 d = d.to(cdt)
                 if need_h:
                     g_h[s:e] = (d @ wt).float() / denom
@@ -73,7 +66,6 @@ class _ChunkedCE(torch.autograd.Function):
 def chunked_cross_entropy(hidden: torch.Tensor, lm_weight: torch.Tensor, labels: torch.Tensor,
                           token_weights: torch.Tensor | None = None, chunk: int = 2048,
                           compute_dtype: torch.dtype | None = None):
-    """hidden: [B,T,d]；labels: [B,T]（模型輸出位置 t 預測 labels[t+1]）。回傳（加權平均 loss、未加權 nll 總和、有效 token 數）。"""
     h = hidden[:, :-1].reshape(-1, hidden.shape[-1])
     lab = labels[:, 1:].reshape(-1)
     w = token_weights[:, 1:].reshape(-1) if token_weights is not None else torch.ones_like(lab, dtype=torch.float32)

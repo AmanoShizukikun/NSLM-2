@@ -88,8 +88,8 @@
 量三件事：該用工具時有沒有用、用對沒有、說做了是不是真的做了。題目原始檔 `build_tool_cases.py`，執行與評分 `nslm.eval.toolbench`：
 
 ```
-python scripts/eval/run_tool_eval.py --model models/NSLM-2-90M-r4 --thinking off --out <資料夾>   # 每題 5 次抽樣
-python scripts/eval/run_tool_eval.py --model models/NSLM-2-90M-r4 --thinking on  --out <資料夾>
+python scripts/eval/run_tool_eval.py --model models/NSLM-2-90M-1112-r4 --thinking off --out <資料夾>   # 每題 5 次抽樣
+python scripts/eval/run_tool_eval.py --model models/NSLM-2-90M-1112-r4 --thinking on  --out <資料夾>
 python scripts/eval/run_tool_eval.py --compare <舊>/results.jsonl <新>/results.jsonl --names r4 r5 --out <檔>
 python scripts/eval/compare.py --a <舊>/results.jsonl --b <新>/results.jsonl     # 每題通過與否的配對比較（同一套）
 ```

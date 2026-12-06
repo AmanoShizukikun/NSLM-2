@@ -1,11 +1,3 @@
-"""nslm-chat/1.0 輸出串流 parser 與 sampler 約束。
-
-設計重點：
-- 只用 token ID 判斷通道；使用者或模型以「一般文字」寫出的 "<|act_start|>" 等字串永遠只是文字，不會被當成指令。
-- banned_ids()/forced_id() 給 runtime 做 logit 遮罩：關閉的通道在取樣層就不可能產生（不是事後隱藏）。
-- 截斷、重複、未開啟通道、控制 token 外洩都會回報錯誤碼，且其內容不會混進 final_text。
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -19,7 +11,7 @@ START, THINK, AFTER_THINK, ACT, TEXT, DONE, Q_THINK, Q_ACT = range(8)
 
 @dataclass
 class Event:
-    type: str            # text_delta / think_delta / action / error / done
+    type: str
     data: Dict = field(default_factory=dict)
 
 
@@ -52,15 +44,14 @@ class StreamParser:
         self.seen_think = self.seen_act = self.think_closed = self.act_closed = False
         self.errors: List[str] = []
         self.stop_reason = ""
-        for t in prefilled:  # add_generation_prompt 已預填的控制 token
+        for t in prefilled:
             self._control(t, [])
 
-    # ---------- runtime 約束 ----------
     def forced_id(self) -> Optional[int]:
         if self.state == THINK and len(self.buf[CH_THINK]) >= self.max_think_tokens:
-            return self.ids["<|think_end|>"]  # thinking 預算用完：強制關閉
+            return self.ids["<|think_end|>"]
         if self.state == AFTER_THINK and self.enable_actions and not self.seen_act:
-            return self.ids["<|act_start|>"]  # 動作開啟時，think 之後必須立刻進動作通道
+            return self.ids["<|act_start|>"]
         if self.state == ACT and len(self.buf[CH_ACT]) >= self.max_action_tokens:
             return self.ids["<|act_end|>"]
         return None
@@ -82,7 +73,6 @@ class StreamParser:
             allowed.add(self.ids["<|im_end|>"])
         return self.control_ids - allowed
 
-    # ---------- 串流 ----------
     def feed(self, tid: int) -> List[Event]:
         ev: List[Event] = []
         if self.state == DONE:
@@ -92,7 +82,7 @@ class StreamParser:
             self._control(tid, ev)
             return ev
         if self.state in (Q_THINK, Q_ACT):
-            return ev  # 隔離區內容直接丟棄，不得進 final_text
+            return ev
         if self.state == THINK:
             self.buf[CH_THINK].append(tid)
             if len(self.buf[CH_THINK]) > self.max_think_tokens:
@@ -106,7 +96,7 @@ class StreamParser:
             return ev
         if self.state in (START, AFTER_THINK):
             if self.enable_actions and not self.seen_act:
-                self._err("missing_action_block", ev)  # 視為 no-action，繼續當一般文字
+                self._err("missing_action_block", ev)
                 self.seen_act = self.act_closed = True
             self.state = TEXT
         self.buf[CH_TEXT].append(tid)
@@ -155,7 +145,7 @@ class StreamParser:
                 self.state = self.prev_state if self.prev_state not in (START, AFTER_THINK) else TEXT
             else:
                 self._err("unexpected_control:act_end", ev)
-        else:  # im_start、tool、多模態、reserved、pad：任何一個出現在輸出都是外洩
+        else:
             self._err(f"control_token_leak:{name}", ev)
             self.state, self.stop_reason = DONE, "control_leak"
             ev.append(Event("done", {}))
@@ -163,7 +153,7 @@ class StreamParser:
     def _delta(self, ch: int, etype: str, ev: List[Event]) -> None:
         text = self.decode(self.buf[ch])
         if text.endswith("�"):
-            return  # UTF-8 尚未完整（BBPE 的半個中文字），先不送出
+            return
         prev = self.emitted[ch]
         if text.startswith(prev) and len(text) > len(prev):
             ev.append(Event(etype, {"text": text[len(prev):]}))
@@ -189,13 +179,12 @@ class StreamParser:
                 action = validate_action(parse_action(action_raw), self.skills, self.scene_ids) if self.skills else parse_action(action_raw)
             except ActionError as e:
                 self.errors.append(e.code)
-                action = None  # 無效動作 → 一律退回 no-action
+                action = None
         return ParseResult(self.decode(self.buf[CH_TEXT]), reasoning, action_raw, action, self.errors, self.stop_reason,
                            len(self.buf[CH_THINK]), len(self.buf[CH_ACT]))
 
 
 def label_channels(ids: Sequence[int], assistant_mask: Sequence[int], id_map: Dict[str, int]) -> List[int]:
-    """把完整序列的每個 token 標成 prompt/text/think/act/control，給 trainer 做分通道 loss 權重。"""
     control = {id_map[t] for t in CONTROL_TOKENS if t in id_map}
     ts, te = id_map["<|think_start|>"], id_map["<|think_end|>"]
     as_, ae = id_map["<|act_start|>"], id_map["<|act_end|>"]

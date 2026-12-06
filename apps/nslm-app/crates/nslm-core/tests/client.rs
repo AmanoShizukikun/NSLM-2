@@ -1,9 +1,3 @@
-//! `Client` 對一個真的 HTTP 伺服器的測試：伺服器是測試裡用 TcpListener 寫的小假伺服器，
-//! 回應的形狀照 `scripts/deploy/nslm_server.py`（/health、/props、/v1/models、/v1/chat/completions 的 SSE）。
-//!
-//! 另外有一個預設不跑的測試 `live_server`：連真的 NSLM 伺服器（本機的 `preview_server_ui.py` 或開發板）聊一輪。
-//!     $env:NSLM_TEST_SERVER = "http://127.0.0.1:8791"; cargo test -p nslm-core --test client -- --ignored --nocapture
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,9 +12,7 @@ const KEY: &str = "test-key";
 
 #[derive(Default)]
 struct Seen {
-    /// 收到的 chat 請求內容
     bodies: Mutex<Vec<Value>>,
-    /// 串流寫到一半發現用戶端斷線
     client_gone: AtomicBool,
 }
 
@@ -67,7 +59,6 @@ fn sse(v: &Value) -> String {
     format!("data: {v}\n\n")
 }
 
-/// 一輪對話的 SSE：思考 → 回覆 → 結尾（timings、usage、nslm）→ [DONE]
 fn script() -> String {
     let mut s = String::new();
     for t in ["主人在打招呼。", "親切地回應。"] {
@@ -109,7 +100,6 @@ fn handle(mut stream: TcpStream, seen: Arc<Seen>) {
                 let _ = stream.write_all(b"HTTP/1.1 500 X\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops");
                 return;
             }
-            // 沒有 Content-Length：寫完就關連線（和 nslm_server.py 的串流一樣）
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
             let text = match mode.as_str() {
                 "error-event" => sse(&json!({"choices": [{"delta": {"content": "講到一半"}}]})) + &sse(&json!({"error": {"message": "上下文滿了", "type": "server_error"}})),
@@ -118,7 +108,6 @@ fn handle(mut stream: TcpStream, seen: Arc<Seen>) {
             };
             let bytes = text.as_bytes();
             if mode == "slow" {
-                // 一直送，直到用戶端斷線（測取消）
                 for _ in 0..400 {
                     if stream.write_all(sse(&json!({"choices": [{"delta": {"content": "字"}}]})).as_bytes()).and_then(|_| stream.flush()).is_err() {
                         seen.client_gone.store(true, Ordering::SeqCst);
@@ -128,7 +117,6 @@ fn handle(mut stream: TcpStream, seen: Arc<Seen>) {
                 }
                 return;
             }
-            // 每 7 個位元組送一塊：一定會切在中文字中間、事件中間
             for part in bytes.chunks(7) {
                 if stream.write_all(part).and_then(|_| stream.flush()).is_err() {
                     return;
@@ -186,7 +174,6 @@ async fn get_json_health_props_models_and_401() {
     let m = client.get_json(&server, Some(KEY), "/v1/models").await.unwrap();
     assert_eq!(m.body["data"][0]["meta"]["n_ctx"], 2048);
 
-    // 不是 JSON 的回應：狀態碼照給，body 是 null
     let html = client.get_json(&server, None, "/html").await.unwrap();
     assert_eq!((html.status, html.body.clone()), (200, Value::Null));
 }
@@ -205,7 +192,6 @@ async fn chat_stream_reassembles_split_utf8_and_reports_usage() {
     assert_eq!(last["usage"]["total_tokens"], 239);
     assert_eq!(last["nslm"]["ctx_parts"]["system"], 120);
     assert_eq!(last["timings"]["predicted_n"], 69);
-    // 送出去的請求：其他欄位原樣，stream 一律是 true
     let sent = seen.bodies.lock().unwrap()[0].clone();
     assert_eq!(sent["stream"], true);
     assert_eq!(sent["effort"], "mid");
@@ -218,40 +204,33 @@ async fn chat_stream_errors() {
     let client = Client::new().unwrap();
     let msg = |m: &str| json!({"model": m, "messages": [{"role": "user", "content": "嗨"}]});
 
-    // 沒有 API key
     let (r, ..) = collect(&client, &server, None, msg("x")).await;
     let e = r.unwrap_err();
     assert_eq!(e.status(), Some(401));
     assert!(e.to_string().contains("API key"), "{e}");
 
-    // 伺服器回錯誤狀態＋說明
     let (r, ..) = collect(&client, &server, Some(KEY), msg("missing")).await;
     let e = r.unwrap_err();
     assert_eq!((e.status(), e.to_string().as_str()), (Some(404), "找不到模型 missing"));
 
-    // 錯誤狀態、內容不是 JSON
     let (r, ..) = collect(&client, &server, Some(KEY), msg("plain500")).await;
     assert_eq!(r.unwrap_err().to_string(), "HTTP 500");
 
-    // 串流裡的 error 事件：前面的字已經交出去，然後回錯誤
     let (r, _, text, _) = collect(&client, &server, Some(KEY), msg("error-event")).await;
     assert!(matches!(r, Err(Error::Server(m)) if m == "上下文滿了"));
     assert_eq!(text, "講到一半");
 
-    // 連線被切在一個事件中間：收到的字保留，半截的事件略過
     let (r, _, text, _) = collect(&client, &server, Some(KEY), msg("cut")).await;
     let sum = r.unwrap();
     assert_eq!(text, "講到一半");
     assert!(!sum.done);
 
-    // 請求不是物件
     let (r, ..) = collect(&client, &server, Some(KEY), json!([1, 2])).await;
     assert!(matches!(r, Err(Error::Protocol(_))));
 }
 
 #[tokio::test]
 async fn connection_refused_is_reported_in_chinese() {
-    // 綁一個埠再放掉：這個埠上沒有人在聽
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let server = ServerUrl::parse(&format!("127.0.0.1:{port}")).unwrap();
     let client = Client::new().unwrap();
@@ -268,7 +247,6 @@ async fn dropping_the_stream_closes_the_connection() {
     let client = Client::new().unwrap();
     let body = json!({"model": "slow", "messages": [{"role": "user", "content": "說個很長的故事"}]});
     let mut got = 0usize;
-    // 收幾個字之後「按停止」：用逾時把 future 丟掉
     let r = tokio::time::timeout(Duration::from_millis(300), client.chat_stream(&server, Some(KEY), &body, |_| got += 1)).await;
     assert!(r.is_err(), "應該還在串流中");
     assert!(got > 0, "停止前應該已經收到一些字");
@@ -281,7 +259,6 @@ async fn dropping_the_stream_closes_the_connection() {
     panic!("丟掉串流之後，伺服器沒有發現用戶端斷線");
 }
 
-/// 連真的 NSLM 伺服器聊一輪（預設不跑；見檔案開頭）。
 #[tokio::test]
 #[ignore]
 async fn live_server() {

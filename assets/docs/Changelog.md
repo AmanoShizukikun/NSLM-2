@@ -1,3 +1,17 @@
+### 2.0.0 (2026 年 12 月 6 日)
+### 重要變更
+- 【重大】第一個公開的對話模型 NSLM-2-90M-1206，Hugging Face 分 safetensors、GGUF、ONNX 三個倉庫；預訓練模型 NSLM-2-90M-Base 同樣公開。
+- 【重大】應用程式可以在裝置上直接推理，不用伺服器：ONNX（CPU，手機也能跑）、GGUF（Windows 用 llama.cpp，CPU、獨顯、內顯隨時切換）、PyTorch safetensors（手機用 candle，電腦先轉成 GGUF）。
+- 【重大】工具呼叫（工具表 v4）：時間、計算、提醒、記憶檔、網路搜尋、知識庫；有風險的工具先問再做，另有斜線指令與 @ 來源。
+### 新增功能
+- 【新增】應用程式與 WebUI 的「模型下載」：內建 Hugging Face 上的模型清單（`apps/nslm-app/crates/nslm-core/data/models.json`），可續傳、逐檔比對 SHA-256。
+- 【新增】llama.cpp 的 nslm 架構（`apps/nslm-app/llama/nslm.patch`、`scripts/build-llama.ps1`）與 GGUF 匯出（`scripts/deploy/export_gguf.py`）；WebUI 有 GGUF 時可以用內建顯示卡（Vulkan）。
+- 【新增】推理伺服器的網頁也有工具流程（`/nslm/chat`）。
+- 【新增】應用程式的語音與視訊通話（角色舞台）。
+### 已知問題
+- 事實常答錯；英文與日文明顯比中文弱。
+- Android 沒有 llama.cpp，手機只能用 ONNX 與 safetensors。
+
 ### 2.0.0-dev (2026 年 11 月 23 日，研發中)
 ![preview](../preview/2.0.0-dev.jpg)
 

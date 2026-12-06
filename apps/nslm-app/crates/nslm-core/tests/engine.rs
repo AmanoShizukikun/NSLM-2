@@ -1,10 +1,3 @@
-//! 裝置上的 ONNX 引擎對真的模型：和 Python 的 `OrtEngine`、`nslm_server.chat_completion` 比對。
-//! 標準答案：`scripts/gen_fixtures.py --engine`（`tests/fixtures/engine.json`；用 CPU、2 個執行緒）。
-//!
-//! 需要模型檔與 ONNX Runtime 的動態函式庫，所以預設不跑：
-//!
-//!     $env:NSLM_ORT_DYLIB = "<專案>\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"
-//!     cargo test -p nslm-core --test engine -- --ignored --nocapture
 #![cfg(feature = "onnx")]
 
 use std::path::PathBuf;
@@ -33,7 +26,6 @@ fn ids(v: &Value) -> Vec<u32> {
     v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
 }
 
-/// 分數最高的 8 個 token 與它們的分數、全部分數的和：和 Python 的結果比
 fn check_top(logits: &[f32], want: &Value, at: &str) {
     let mut order: Vec<usize> = (0..logits.len()).collect();
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
@@ -101,7 +93,7 @@ fn chat_with_real_model_matches_python() {
     let env = environment(&dylib()).unwrap();
     let model_dir = repo().join(f["model_dir"].as_str().unwrap());
     let mut eng = OrtEngine::load(env, &model_dir, &EngineOptions { threads: 2, spin: true, ..EngineOptions::default() }).unwrap();
-    feed(&mut eng, &(10..42).collect::<Vec<u32>>()).unwrap(); // 和伺服器一樣先暖機
+    feed(&mut eng, &(10..42).collect::<Vec<u32>>()).unwrap();
     eng.reset();
     let tok = Tokenizer::from_file(model_dir.join("tokenizer.json")).unwrap();
     let mut chat = LocalChat::new(eng, tok, f["model"].as_str().unwrap(), false);

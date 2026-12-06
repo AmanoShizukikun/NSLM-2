@@ -1,13 +1,3 @@
-# Build the Android APK.  (ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less scripts as cp950.)
-#
-#   .\scripts\build-apk.ps1                      # debug APK, arm64 + x86_64 (x86_64 is for the emulator)
-#   .\scripts\build-apk.ps1 -Targets aarch64     # phone only
-#   .\scripts\build-apk.ps1 -Release             # release build (needs a signing config, see README)
-#
-# Why not just `npx tauri android build`?  On Windows the Tauri CLI links the compiled library into the Android
-# project with a symbolic link, which needs Windows "Developer Mode".  When symlinks are allowed this script simply
-# runs the Tauri CLI.  When they are not, it lets the Tauri CLI compile the Rust library (that part works; only the
-# link step fails), copies the library into jniLibs itself, and runs Gradle with the Rust tasks skipped.
 param(
   [string[]]$Targets = @("aarch64", "x86_64"),
   [switch]$Release
@@ -54,11 +44,9 @@ if (Test-Symlink) {
     $m = $map[$t]
     $so = Join-Path $targetDir "$($m.triple)\$profile_\libnslm_app_lib.so"
     $jni = Join-Path $app "src-tauri\gen\android\app\src\main\jniLibs\$($m.abi)"
-    # a leftover copy would make the CLI's "remove then symlink" step delete nothing useful; start clean
     Remove-Item (Join-Path $jni "libnslm_app_lib.so") -Force -ErrorAction SilentlyContinue
     Write-Host "== compiling $($m.triple) ($profile_)"
     $log = Join-Path $targetDir "tauri-android-$t.log"
-    # cmd /c so that the CLI's stderr does not become PowerShell errors
     cmd /c "npx $($tauriArgs -join ' ') --target $t > `"$log`" 2>&1"
     if ($LASTEXITCODE -eq 0) { Write-Host "   (the CLI finished by itself)"; continue }
     $text = Get-Content $log -Raw
@@ -78,8 +66,6 @@ if (Test-Symlink) {
     $a = $map[$t].arch
     $gradleArgs += @("-x", ("rustBuild" + $a.Substring(0, 1).ToUpper() + $a.Substring(1) + $cap.ToTitleCase($profile_)))
   }
-  # Gradle repackages an existing APK in place and leaves the replaced libraries as dead space
-  # (a 60 MB APK stayed at 311 MB after the libraries shrank), so always start from no APK.
   Remove-Item (Join-Path $apkDir "*.apk") -Force -ErrorAction SilentlyContinue
   Write-Host "== gradle $($gradleArgs -join ' ')"
   Push-Location (Join-Path $app "src-tauri\gen\android")

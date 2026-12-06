@@ -1,39 +1,28 @@
-"""nslm-chat/1.1 的純 Python 渲染：輸出與 chat_template.jinja 逐字相同（tests/test_protocol_v11.py 會比對）。
-
-為什麼要有兩份：
-- Jinja 版是交付給 HF（`tokenizer.apply_chat_template`）與 SFT 打包用的。
-- 這一份給執行端用，特別是 RK3399：不需要 transformers 與 jinja2（省記憶體、省啟動時間），
-  而且可以「一段一段」渲染。每一段都在控制 token 的邊界上，所以分段 tokenize 的結果和整段一起 tokenize 相同，
-  新的一輪只需要 tokenize 並餵入新增的那幾段，不用每輪把整個對話重新渲染一次。
-
-分段：
-    render_system(...)           '<|im_start|>system\\n…<|im_end|>\\n'（固定前綴，可存成 KV 快照）
-    render_message(m, ...)       一則訊息，含結尾的 '\\n'
-    generation_prompt(...)       '<|im_start|>assistant\\n' ＋預填的控制 token
-"""
-
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .calls import CallSpec
 from .special_tokens import EMOTIONS, ESCAPE_CHAR
 
+PLAN_MARK = "〔計畫〕"
+PLAN_CUE_HEAD = "\n" + PLAN_MARK
+PLAN_CUE_CHARS = 96
 PERSONA_FIELDS = (("name", "名稱"), ("self_ref", "自稱"), ("user_ref", "稱呼使用者"), ("style", "語氣"),
                   ("background", "背景"), ("boundaries", "界線"))
 
-# 推理強度（2026-11-23 使用者：自適應思考——強度是行為引導，影響思考深度，不是 token 截斷線；最高有硬上限 4096 token，
-# 65536 的上下文取 1/16；思考簡潔乾淨、低於上限最好，不要為了思考而思考）。
-# 思考開、而且呼叫端給了強度時，[模式] 多一行「推理強度：中」；沒給（舊模型、舊資料）時輸出和 1.1 逐字相同。
 THINK_EFFORTS = {"low": "低", "mid": "中", "high": "高", "max": "最高"}
-THINK_HARD_CAP = 4096
-# 每個強度「大約可以想多深」（token）：訓練資料依這個配強度（nslm.data.views），WebUI 顯示給使用者看；
-# 不是截斷線——執行端只有 THINK_HARD_CAP 這一個硬上限。使用者 11-23 定：低 64、中 256、高 1024、最高 4096。
-THINK_EFFORT_DEPTH = {"low": 64, "mid": 256, "high": 1024, "max": THINK_HARD_CAP}
+THINK_BUDGET = {"low": 64, "mid": 128, "high": 256, "max": 512}
+THINK_HARD_CAP = THINK_BUDGET["max"]
+THINK_EFFORT_DEPTH = THINK_BUDGET
+
+
+def think_budget(effort: Optional[str]) -> int:
+    key = effort if effort in THINK_BUDGET else next((k for k, lab in THINK_EFFORTS.items() if lab == effort), "mid")
+    return THINK_BUDGET[key]
 
 
 def effort_label(effort: Optional[str]) -> Optional[str]:
-    """low／mid／high／max 或 低／中／高／最高 → 顯示用的中文；其他（None、空字串、不認得的）→ None（不渲染）。"""
     if not effort:
         return None
     if effort in THINK_EFFORTS:
@@ -46,24 +35,27 @@ class RenderError(ValueError):
 
 
 def esc(t: Any) -> str:
-    """不受信任的文字一律跳脫 "<|"，tokenizer 就無法把它比對成控制 token。"""
     return str(t).replace("<|", "<" + ESCAPE_CHAR + "|")
 
 
 def fit_tool_result(text: str, encode, max_tokens: int = 64) -> str:
-    """工具結果在寫進上下文前的整理（執行端與 SFT 資料共用，兩邊的 token 才會一樣）：
-    控制字元換成空白；超過 max_tokens 就從字元截短再補「…」（不從 token 截：會切到半個字）。
-    回傳整理後的文字（還沒跳脫）；寫入時用 esc() 跳脫再 tokenize。encode：文字 → token ID 串。"""
     text = "".join(c if (c >= " " or c in "\n\t") and c != "\x7f" else " " for c in str(text)).replace("\r", " ")
+    text, cue = split_plan_cue(text)
     out = text
     while out and len(encode(esc(out))) > max_tokens:
         text = text[:max(1, int(len(text) * 0.85)) - 1] if len(text) > 1 else ""
         out = (text + "…") if text else ""
-    return out
+    return out + cue
+
+
+def split_plan_cue(text: str) -> Tuple[str, str]:
+    at = text.rfind(PLAN_CUE_HEAD)
+    if at < 0 or len(text) - at > PLAN_CUE_CHARS or "\n" in text[at + 1:]:
+        return text, ""
+    return text[:at], text[at:]
 
 
 def tool_dict(spec: CallSpec) -> Dict[str, Any]:
-    """CallSpec → 模板用的 dict（Jinja 與這裡共用同一種格式）。"""
     return {"name": spec.name, "desc": spec.desc,
             "args": [{"name": a.name, "kind": a.kind, "choices": list(a.choices), "required": a.required} for a in spec.args]}
 
@@ -178,15 +170,18 @@ def render_message(m: Dict[str, Any], *, enable_thinking: bool = False, enable_a
         return f"<|im_start|>{role}\n" + _data(m.get("content")) + "<|im_end|>\n"
     if role == "assistant":
         out = ["<|im_start|>assistant\n"]
-        if enable_thinking and m.get("reasoning_content") and ((not drop_history_thinking) or last):
+        show_think = enable_thinking and ((not drop_history_thinking) or last or bool(m.get("keep_thinking")))
+        if show_think and m.get("reasoning_content"):
             out.append("<|think_start|>" + esc(m["reasoning_content"]) + "<|think_end|>")
-        if enable_actions and lead_action and m.get("lead", True):     # lead=False：這一輪當時沒開動作（逐輪開關）
+        if enable_actions and lead_action and m.get("lead", True):
             out.append("<|act_start|>" + (_action(m["action"]) if m.get("action") else "none") + "<|act_end|>")
         if m.get("tool_calls"):
             if not has_tools:
                 raise RenderError("tool_calls require tools")
             for tc in m["tool_calls"]:
                 out.append("<|tool_call|>" + esc(tc["raw"]) + "<|tool_result|>" + esc(tc.get("result", "")) + "<|tool_end|>")
+                if show_think and tc.get("think"):
+                    out.append("<|think_start|>" + esc(tc["think"]) + "<|think_end|>")
         out.append(_reply(m.get("content"), enable_actions) + "<|im_end|>\n")
         return "".join(out)
     if role == "system":
@@ -206,7 +201,6 @@ def render_conversation(messages: Iterable[Dict[str, Any]], *, add_generation_pr
                         user_nickname: Optional[str] = None, skills: Sequence[Dict[str, Any]] = (),
                         tools: Sequence[Dict[str, Any]] = (), lead_action: bool = True,
                         drop_history_thinking: bool = True, think_effort: Optional[str] = None) -> str:
-    """整段渲染，和 `tokenizer.apply_chat_template(..., tokenize=False)` 的輸出相同。"""
     msgs: List[Dict[str, Any]] = list(messages)
     system = None
     if msgs and msgs[0]["role"] == "system":

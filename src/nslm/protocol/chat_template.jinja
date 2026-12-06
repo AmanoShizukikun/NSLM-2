@@ -129,7 +129,8 @@
 {%- elif m.role == 'assistant' -%}
 {{- '<|im_start|>assistant\n' -}}
 {%- generation -%}
-{%- if enable_thinking and m.reasoning_content is defined and m.reasoning_content and ((not drop_history_thinking) or loop.last) -%}
+{%- set show_think = enable_thinking and ((not drop_history_thinking) or loop.last or (m.keep_thinking is defined and m.keep_thinking)) -%}
+{%- if show_think and m.reasoning_content is defined and m.reasoning_content -%}
 {{- '<|think_start|>' ~ esc(m.reasoning_content) ~ '<|think_end|>' -}}
 {%- endif -%}
 {%- if enable_actions and lead_action and (m.lead is not defined or m.lead) -%}
@@ -139,6 +140,9 @@
 {%- if not (tools is defined and tools) -%}{{- raise_exception('tool_calls require tools') -}}{%- endif -%}
 {%- for tc in m.tool_calls -%}
 {{- '<|tool_call|>' ~ esc(tc.raw) ~ '<|tool_result|>' ~ esc(tc.result | default('')) ~ '<|tool_end|>' -}}
+{%- if show_think and tc.think is defined and tc.think -%}
+{{- '<|think_start|>' ~ esc(tc.think) ~ '<|think_end|>' -}}
+{%- endif -%}
 {%- endfor -%}
 {%- endif -%}
 {{- render_reply(m.content) ~ '<|im_end|>' -}}

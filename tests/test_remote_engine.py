@@ -1,5 +1,3 @@
-"""遠端引擎（nslm.runtime.remote＋scripts/deploy/board_serve.py）：結果要和直接用本機引擎一樣；斷線重連後狀態不亂。"""
-
 import collections
 import importlib.util
 import sys
@@ -12,8 +10,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from nslm.runtime.engine import Engine  # noqa: E402
-from nslm.runtime.remote import RemoteEngine  # noqa: E402
+from nslm.runtime.engine import Engine
+from nslm.runtime.remote import RemoteEngine
 
 _spec = importlib.util.spec_from_file_location("board_serve", ROOT / "scripts" / "deploy" / "board_serve.py")
 bs = importlib.util.module_from_spec(_spec)
@@ -22,7 +20,6 @@ KEY = b"test-key-0123456789abcdef"
 
 
 class FakeEngine(Engine):
-    """logits 由目前上下文的 token 決定（像真的模型一樣只看歷史），可截斷、可快照。"""
     max_len, prefill_chunk, can_truncate = 64, 8, True
 
     def __init__(self):
@@ -57,7 +54,7 @@ def start_server():
                 conn = lst.accept()
             except OSError:
                 return
-            except Exception:  # noqa: BLE001  金鑰不對（AuthenticationError）：和 board_serve 一樣繼續等
+            except Exception:
                 continue
             stop["conns"].append(conn)
             eng.reset()
@@ -87,7 +84,6 @@ def test_remote_matches_local_and_survives_reconnect():
     local.restore(lsnap)
     assert remote.pos == local.pos == 12
     np.testing.assert_allclose(remote.feed([5]), local.feed([5]), atol=0)
-    # 伺服端那條連線斷掉（像板子重開服務）：重連後把上下文重送，快照編號失效就用 token 重算
     for c in srv["conns"]:
         c.close()
     np.testing.assert_allclose(remote.feed([6]), local.feed([6]), atol=0)

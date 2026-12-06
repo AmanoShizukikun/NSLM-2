@@ -1,0 +1,219 @@
+{
+ "format": "nslm-models/1",
+ "updated": "2026-12-06",
+ "sources": {
+  "huggingface": "https://huggingface.co"
+ },
+ "models": [
+  {
+   "id": "NSLM-2-90M-1206-ONNX",
+   "title": "NSLM-2-90M-1206（ONNX int8）",
+   "description": "正式版對話模型（2026-12-06）：角色扮演、自適應思考、會用工具。ONNX int8，檔案最小，手機也能跑；decode 圖是選配，生成快約三成。",
+   "license": "apache-2.0",
+   "n_ctx": 65536,
+   "think_effort": true,
+   "files": [
+    {
+     "name": "capabilities.json",
+     "size": 405,
+     "sha256": "ed3a470d410fb9f6de05f5d7d1e43d82f092d366e282da25082e38e0ae022f86",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/capabilities.json"
+    },
+    {
+     "name": "chat_template.jinja",
+     "size": 9263,
+     "sha256": "df35581ebcd63f1fc5116666a7b234d89deeb82762061aa986bf481909924a3a",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/chat_template.jinja"
+    },
+    {
+     "name": "config.json",
+     "size": 986,
+     "sha256": "4dc9e98d586ac6c1648d5bb2bc0b0eb6265833035db8fddd163fc75dc205b801",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/config.json"
+    },
+    {
+     "name": "decode.onnx",
+     "size": 758942,
+     "sha256": "2a7379a685806e6a7c5f1af53cace15afaa753e245b3746a9651e0fefcf842c5",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/decode.onnx",
+     "optional": true
+    },
+    {
+     "name": "decode.onnx.data",
+     "size": 173214720,
+     "sha256": "6fdc8951d4721f7691ec448e200510577287d9f7b9346f31d4e7d3e76b292fe5",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/decode.onnx.data",
+     "optional": true
+    },
+    {
+     "name": "model.onnx",
+     "size": 1607732,
+     "sha256": "051a0162913cb33efcf4016c8a7112fed174beb79ba68ae942ce544bf17d644b",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/model.onnx"
+    },
+    {
+     "name": "model.onnx.data",
+     "size": 156436480,
+     "sha256": "b0123b630ceaa2ba73da1d414b2ec39698c71586035a8985c95f1dee328fc529",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/model.onnx.data"
+    },
+    {
+     "name": "ns_export.json",
+     "size": 7064,
+     "sha256": "c6d034540951d219e2615436e817b3586eee2daf4615d447f5dff86cbdaec11a",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/ns_export.json"
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 2605374,
+     "sha256": "1c4bab4ce6a2868c20130787bbe50964a9744d9248c9986088c254daa6b03c99",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/tokenizer.json"
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 1581,
+     "sha256": "6f6f088308ed1e8a1d3aa0cc2b28f96f8ab22f57ecdd63fa3bc01986b4becbe3",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-ONNX/resolve/main/tokenizer_config.json"
+    }
+   ]
+  },
+  {
+   "id": "NSLM-2-90M-1206-GGUF",
+   "title": "NSLM-2-90M-1206（GGUF Q8_0）",
+   "description": "正式版對話模型（2026-12-06）的 GGUF（Q8_0），給加了 nslm 架構的 llama.cpp 用。",
+   "license": "apache-2.0",
+   "n_ctx": 65536,
+   "think_effort": true,
+   "files": [
+    {
+     "name": "capabilities.json",
+     "size": 405,
+     "sha256": "ed3a470d410fb9f6de05f5d7d1e43d82f092d366e282da25082e38e0ae022f86",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-GGUF/resolve/main/capabilities.json"
+    },
+    {
+     "name": "chat_template.jinja",
+     "size": 9263,
+     "sha256": "df35581ebcd63f1fc5116666a7b234d89deeb82762061aa986bf481909924a3a",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-GGUF/resolve/main/chat_template.jinja"
+    },
+    {
+     "name": "config.json",
+     "size": 986,
+     "sha256": "4dc9e98d586ac6c1648d5bb2bc0b0eb6265833035db8fddd163fc75dc205b801",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-GGUF/resolve/main/config.json"
+    },
+    {
+     "name": "NSLM-2-90M-1206-Q8_0.gguf",
+     "size": 112108256,
+     "sha256": "a0cdb97f5065234086d64070ed707b42c3d6dabf68a1538644d762ee214268cf",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-GGUF/resolve/main/NSLM-2-90M-1206-Q8_0.gguf"
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 2605374,
+     "sha256": "1c4bab4ce6a2868c20130787bbe50964a9744d9248c9986088c254daa6b03c99",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-GGUF/resolve/main/tokenizer.json"
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 1581,
+     "sha256": "6f6f088308ed1e8a1d3aa0cc2b28f96f8ab22f57ecdd63fa3bc01986b4becbe3",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206-GGUF/resolve/main/tokenizer_config.json"
+    }
+   ]
+  },
+  {
+   "id": "NSLM-2-90M-1206",
+   "title": "NSLM-2-90M-1206（PyTorch safetensors）",
+   "description": "正式版對話模型（2026-12-06）的原始權重：PyTorch safetensors（F32），和 Hugging Face 上的相同。",
+   "license": "apache-2.0",
+   "n_ctx": 65536,
+   "think_effort": true,
+   "files": [
+    {
+     "name": "capabilities.json",
+     "size": 405,
+     "sha256": "ed3a470d410fb9f6de05f5d7d1e43d82f092d366e282da25082e38e0ae022f86",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/capabilities.json"
+    },
+    {
+     "name": "chat_template.jinja",
+     "size": 9263,
+     "sha256": "df35581ebcd63f1fc5116666a7b234d89deeb82762061aa986bf481909924a3a",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/chat_template.jinja"
+    },
+    {
+     "name": "config.json",
+     "size": 1114,
+     "sha256": "e32642e3c8da2d981e98760e59aae316c163bb294b79f7b7837f51a2b8901b6f",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/config.json"
+    },
+    {
+     "name": "generation_config.json",
+     "size": 204,
+     "sha256": "17e54a45ef185da732c97db885347640987e5460119a6c55fb254ff11304a004",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/generation_config.json"
+    },
+    {
+     "name": "model.safetensors",
+     "size": 357056592,
+     "sha256": "4a14ae1ca3a1b4c0f042017e40a1f4a50af0b193cc9fcb925cfd415f63a90b88",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/model.safetensors"
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 2605374,
+     "sha256": "1c4bab4ce6a2868c20130787bbe50964a9744d9248c9986088c254daa6b03c99",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/tokenizer.json"
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 1581,
+     "sha256": "6f6f088308ed1e8a1d3aa0cc2b28f96f8ab22f57ecdd63fa3bc01986b4becbe3",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-1206/resolve/main/tokenizer_config.json"
+    }
+   ]
+  },
+  {
+   "id": "NSLM-2-90M-Base",
+   "title": "NSLM-2-90M Base（預訓練）",
+   "description": "9 千萬參數的預訓練基底模型，繁中為主，也讀過英文與日文。只做過預訓練、沒有對話微調：適合試接續文字與語言能力，當聊天助理用回覆會不穩定，也不會用工具。PyTorch safetensors（F32）。",
+   "license": "apache-2.0",
+   "n_ctx": 65536,
+   "think_effort": false,
+   "files": [
+    {
+     "name": "config.json",
+     "size": 1114,
+     "sha256": "e32642e3c8da2d981e98760e59aae316c163bb294b79f7b7837f51a2b8901b6f",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-Base/resolve/main/config.json"
+    },
+    {
+     "name": "generation_config.json",
+     "size": 224,
+     "sha256": "6e9ffb391f0df6971e3c3d2bc8a2e2a183671b3a62e3e80e834eb155d3e6b98f",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-Base/resolve/main/generation_config.json"
+    },
+    {
+     "name": "model.safetensors",
+     "size": 357056592,
+     "sha256": "14fddf01d47cd3f2dfc27a0ebb2ee5bf8a1a73b22724a38c4082c3a8f35b2862",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-Base/resolve/main/model.safetensors"
+    },
+    {
+     "name": "tokenizer.json",
+     "size": 2605374,
+     "sha256": "1c4bab4ce6a2868c20130787bbe50964a9744d9248c9986088c254daa6b03c99",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-Base/resolve/main/tokenizer.json"
+    },
+    {
+     "name": "tokenizer_config.json",
+     "size": 1581,
+     "sha256": "6f6f088308ed1e8a1d3aa0cc2b28f96f8ab22f57ecdd63fa3bc01986b4becbe3",
+     "huggingface": "AmanoShizukikun/NSLM-2-90M-Base/resolve/main/tokenizer_config.json"
+    }
+   ]
+  }
+ ]
+}

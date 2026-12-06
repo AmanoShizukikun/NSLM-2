@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""在桌機匯出 RK3399 測速用的隨機權重 ONNX 模型（速度只和形狀有關，與權重數值無關，訓練前就能量）。
-
-    python scripts/deploy/rk3399_bench/export_models.py --out models/rk3399_bench \
-        --variants A0 A1 A2 A3 A4 A5 A6 --formats int8 --kv shared
-    python scripts/deploy/rk3399_bench/export_models.py --out ...（同一個資料夾） --variants A0 --kv concat   # 追加到同一份 manifest
-
-變體：
-- `A0`–`A6`：G2 消融組（configs/model/ns-s.yaml 套上 scripts/eval/g2_ablation.py 的矩陣；A0＝plain、A1–A5＝只開一個元件、A6＝全開）。
-- `ns-s`、`ns-s-plain`、`ns-m`、`ns-m-plain`：舊版量測用的規模對照。
-- `configs/model/` 裡任何一份設定的檔名（不含 .yaml），例如 `nslm-2-90m-v2`、`nslm-2-90m-v3`（局部:全域 3:1）。
-產出：<out>/<變體>-<格式>-<kv>/model.onnx(+.data)、ns_export.json，以及 <out>/manifest.json、measure.py、README.md。
-shared 另外有 decode.onnx(+.data)：單 token decode 的靜態圖（--decode-max-len，預設 2048；0＝不匯出）。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -37,7 +23,7 @@ SCALES = {
 
 
 def variant_config(name: str):
-    from g2_ablation import matrix, run_delta
+    from g2_ablation import G2_FULL, matrix, run_delta
 
     from nslm.modeling import NSConfig
     from nslm.paths import CONFIGS
@@ -45,9 +31,9 @@ def variant_config(name: str):
         cfg = NSConfig(**SCALES[name.replace("-plain", "")])
         return cfg.plain_baseline() if name.endswith("-plain") else cfg
     own = CONFIGS / "model" / f"{name}.yaml"
-    if own.exists() and name != "ns-s":                  # 整份模型設定，例如 nslm-2-90m-v2、nslm-2-90m-v3（局部:全域）
+    if own.exists() and name != "ns-s":
         return NSConfig(**yaml.safe_load(open(own, encoding="utf-8")))
-    full = yaml.safe_load(open(CONFIGS / "model" / "ns-s.yaml", encoding="utf-8"))
+    full = dict(G2_FULL)
     delta = run_delta(full, name)
     if delta is None:
         raise SystemExit(f"不認得的變體：{name}（可用：{', '.join(list(matrix(full)) + list(SCALES))}，"

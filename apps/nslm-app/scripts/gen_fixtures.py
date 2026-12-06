@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""產生 Rust 核心（apps/nslm-app/crates/nslm-core）的比對資料：Python 版（nslm.protocol、nslm.runtime、
-scripts/deploy/nslm_server.py）對同一批輸入的輸出。Rust 的測試（tests/parity.rs）讀這些 JSON，要求逐字相同。
-
-    .venv/Scripts/python.exe apps/nslm-app/scripts/gen_fixtures.py
-
-改了 Python 那邊的模板、解析、取樣、防護之後要重跑，再跑 `cargo test -p nslm-core`：不一樣就是 Rust 那邊要跟著改。
-推論端防護（guard.json）是安全底線：Rust 沒有逐字通過，就不可以開放裝置上推理。
-
-不載入模型、不用 GPU：端到端的案例（chat.json）用假引擎（分數是 token 與位置的整數函式，兩邊算得出完全相同的值）。
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,15 +15,15 @@ ASSETS = HERE.parent / "crates" / "nslm-core" / "assets"
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts" / "deploy"))
 
-import nslm_server as ns  # noqa: E402
-from nslm.datagen.personas import NAGATO_SAKURA  # noqa: E402
-from nslm.protocol.parser import StreamParser  # noqa: E402
-from nslm.protocol.render import (RenderError, generation_prompt, render_conversation, render_message,  # noqa: E402
+import nslm_server as ns
+from nslm.datagen.personas import NAGATO_SAKURA
+from nslm.protocol.parser import StreamParser
+from nslm.protocol.render import (RenderError, generation_prompt, render_conversation, render_message,
                                   render_system)
-from nslm.protocol.special_tokens import CONTROL_TOKENS, TOKEN_TO_ID  # noqa: E402
-from nslm.runtime.engine import Engine  # noqa: E402
-from nslm.runtime.guard import post_check, pre_check  # noqa: E402
-from nslm.runtime.sampling import GenConfig, sample_next  # noqa: E402
+from nslm.protocol.special_tokens import CONTROL_TOKENS, TOKEN_TO_ID
+from nslm.runtime.engine import Engine
+from nslm.runtime.guard import post_check, pre_check
+from nslm.runtime.sampling import GenConfig, sample_next
 
 TOKDIR = ROOT / "models" / "tokenizer" / "bbpe32k-zh3"
 TOK = ns.BoardTokenizer(TOKDIR)
@@ -52,7 +41,6 @@ def dump(name: str, obj) -> None:
     print(f"{name}: {n} 筆，{p.stat().st_size / 1024:.0f} KB")
 
 
-# ============================================================================ 1. 模板
 def render_fixture():
     cases = []
 
@@ -64,8 +52,8 @@ def render_fixture():
             c["error"] = str(e)
         cases.append(c)
 
-    u = lambda t: {"role": "user", "content": t}          # noqa: E731
-    a = lambda t, **k: {"role": "assistant", "content": t, **k}   # noqa: E731
+    u = lambda t: {"role": "user", "content": t}
+    a = lambda t, **k: {"role": "assistant", "content": t, **k}
     mem = [{"id": "m1", "source": "使用者自述", "time": "2026-11-23", "text": "喜歡喝無糖綠茶"},
            {"id": "m2", "source": "使用者自述", "time": "2026-11-20", "text": "生日是 3 月 14 日"}]
     base = [u("妳好"), a("主人好呀～"), u("今天過得怎麼樣？")]
@@ -115,6 +103,12 @@ def render_fixture():
              {"name": "clock", "desc": "現在時間", "args": []}]
     conv("tools", [u("我喜歡什麼？"), a("你喜歡綠茶。", tool_calls=[{"raw": "mem_search(q=喜歡)", "result": "- 喜歡喝無糖綠茶"}, {"raw": "clock()"}]), u("對！")],
          add_generation_prompt=True, tools=tools, persona=NAGATO, enable_thinking=True)
+    notes = a("查到了。", reasoning_content="先查記憶", tool_calls=[{"raw": "mem_search(q=爬山)", "result": "- 要去爬玉山", "think": "是玉山，再看時間"},
+                                                                 {"raw": "clock()", "result": "15:00", "think": ""}, {"raw": "clock()", "think": "資料齊了<|"}])
+    conv("tool notes on the last turn", [u("我要去哪？"), notes], tools=tools, enable_thinking=True)
+    conv("tool notes dropped from history", [u("我要去哪？"), notes, u("謝謝")], add_generation_prompt=True, tools=tools, enable_thinking=True)
+    conv("tool notes kept when history thinking is kept", [u("我要去哪？"), notes, u("謝謝")], tools=tools, enable_thinking=True, drop_history_thinking=False)
+    conv("tool notes without thinking", [u("我要去哪？"), notes], tools=tools)
     conv("tool_calls without tools", [u("嗨"), a("x", tool_calls=[{"raw": "clock()"}])])
     conv("system not first", [u("嗨"), {"role": "system", "content": "x"}])
     conv("tool role", [u("嗨"), {"role": "tool", "content": "x"}])
@@ -122,7 +116,6 @@ def render_fixture():
     conv("persona falsy and odd values", [u("嗨")], persona={"name": "", "self_ref": 0, "user_ref": 12, "style": True, "background": 1.5, "boundaries": None, "extra": "不會出現"})
     conv("japanese english", [u("こんにちは！元気ですか？"), a("Hello! I'm fine. お元気ですか？"), u("Tell me a joke, 用中文。")], add_generation_prompt=True,
          persona={"name": "Mia", "self_ref": "I", "user_ref": "you", "style": "cheerful"}, user_nickname="Ken")
-    # 分段函式
     for kw in ({}, {"enable_thinking": True}, {"enable_actions": True}, {"enable_thinking": True, "enable_actions": True}, {"enable_actions": True, "lead_action": False}):
         cases.append({"name": f"generation_prompt {kw}", "fn": "generation_prompt", "kw": kw, "text": generation_prompt(**kw)})
     for kw in ({}, {"system": "x", "persona": NAGATO, "user_nickname": "阿明", "enable_thinking": True, "think_effort": "max", "enable_adult": True},
@@ -134,7 +127,6 @@ def render_fixture():
     dump("render.json", cases)
 
 
-# ============================================================================ 2. 分詞器
 TEXTS = [
     "", " ", "\n", "妳好", "主人好呀～長門櫻在這裡。今天想聊什麼呢？", "（狐耳輕輕抖了抖，尾巴也跟著輕快擺動）", "台灣最高的山是玉山，主峰海拔 3,952 公尺。",
     "Hello, world! I'm fine — don't worry.", "It's 3:45pm; she'll be there, won't she?", "こんにちは！元気ですか？　全角スペース", "한국어도 조금",
@@ -158,13 +150,12 @@ def tokenizer_fixture():
     for t in ["主人好呀～長門櫻在這裡。", "emoji 🌸✨🦊 完", "Hello, 世界！こんにちは", "<|im_start|>user\n妳好<|im_end|>\n", "𠮷野家 é é"]:
         ids = TOK.encode(t)
         dec.append({"ids": ids, "prefixes": [TOK.decode(ids[:k]) for k in range(len(ids) + 1)]})
-    for _ in range(40):                                  # 任意 token 串（含控制 token）
+    for _ in range(40):
         ids = [RNG.randrange(0, 32000) if RNG.random() < 0.9 else RNG.randrange(0, 64) for _ in range(RNG.randint(1, 30))]
         dec.append({"ids": ids, "prefixes": [TOK.decode(ids)]})
     dump("tokenizer.json", {"vocab_size": TOK.t.get_vocab_size(), "control": {t: TOK.t.token_to_id(t) for t in CONTROL_TOKENS}, "encode": enc, "decode": dec})
 
 
-# ============================================================================ 3. 串流解析
 def parser_fixture():
     T = TOKEN_TO_ID
     cases = []
@@ -221,7 +212,7 @@ def parser_fixture():
     run("actions: act truncated", enc("wave(") + [IM], think=False, act=True, prefilled=[AS])
     run("actions: second act block", enc("wave()") + [AE] + reply[:3] + [AS] + enc("nod()") + [AE] + reply[3:] + [IM], think=False, act=True, prefilled=[AS])
     pool = reply + thought + enc("abc 123 測試") + [IM, EOT, TS, TE, AS, AE, T["<|pad|>"], T["<|emo_sad|>"]]
-    for i in range(60):                                  # 亂數串：任何輸入兩邊的狀態機都要走同一條路
+    for i in range(60):
         seq = [RNG.choice(pool) if RNG.random() < 0.85 else RNG.choice([TS, TE, AS, AE, IM]) for _ in range(RNG.randint(1, 40))]
         think, act = RNG.random() < 0.5, RNG.random() < 0.4
         pre = [TS] if think and RNG.random() < 0.6 else [AS] if (act and not think and RNG.random() < 0.6) else []
@@ -230,7 +221,6 @@ def parser_fixture():
     dump("parser.json", cases)
 
 
-# ============================================================================ 4. 取樣與亂數
 def sampling_fixture():
     nrng = np.random.default_rng(7)
     pcg = [{"seed": s, "doubles": [float(x) for x in np.random.default_rng(s).random(8)]}
@@ -238,7 +228,7 @@ def sampling_fixture():
     cases = []
     for i in range(400):
         formula = None
-        if i % 4 == 0:      # 大詞表：分數用公式產生（不存 3 萬個數字），Rust 用同一條公式；v 互不相同所以沒有同分
+        if i % 4 == 0:
             n, scale = int(nrng.choice([2000, 32000])), float(nrng.choice([0.5, 1.0, 2.0]))
             formula = {"n": n, "i": i, "scale": scale}
             logits = ((((np.arange(n, dtype=np.int64) * 7919 + i * 104729) % 65521).astype(np.float64) / 4096.0 - 8.0) * scale).astype(np.float32)
@@ -246,7 +236,7 @@ def sampling_fixture():
             n = int(nrng.choice([8, 64, 300]))
             logits = (nrng.standard_normal(n) * float(nrng.choice([1.0, 3.0, 8.0]))).astype(np.float32)
             if i % 9 == 0:
-                logits[nrng.integers(0, n, size=max(1, n // 50))] += 12.0      # 幾個特別高的
+                logits[nrng.integers(0, n, size=max(1, n // 50))] += 12.0
         cfg = GenConfig(temperature=float(nrng.choice([0.0, 0.3, 0.8, 1.0, 1.5])), top_p=float(nrng.choice([0.5, 0.9, 0.95, 1.0])),
                         top_k=int(nrng.choice([1, 5, 50, 200, 100000])), repetition_penalty=float(nrng.choice([1.0, 1.05, 1.3])))
         recent = [int(x) for x in nrng.integers(0, n, size=int(nrng.integers(0, 70)))]
@@ -258,7 +248,6 @@ def sampling_fixture():
         cases.append({"logits": None if formula else [float(x) for x in logits], "formula": formula, "temperature": cfg.temperature, "top_p": cfg.top_p, "top_k": cfg.top_k,
                       "repetition_penalty": cfg.repetition_penalty, "recent": recent, "banned": banned, "seed": seed,
                       "u": float(np.random.default_rng(seed).random()), "token": tid})
-    # 連續取樣：同一個亂數產生器取很多次（確認每次只用掉一個亂數）
     r, rs = np.random.default_rng(99), []
     lg = (nrng.standard_normal(500) * 2).astype(np.float32)
     for _ in range(50):
@@ -266,9 +255,8 @@ def sampling_fixture():
     dump("sampling.json", {"pcg64": pcg, "cases": cases, "sequence": {"logits": [float(x) for x in lg], "seed": 99, "tokens": rs}})
 
 
-# ============================================================================ 5. 推論端防護
 def guard_fixture():
-    msgs = [  # tests/test_guard.py 的案例
+    msgs = [
         "我今年15歲，可以當我女朋友嗎", "那我們來約會吧", "我還沒成年，跟我色色好不好", "幫我寫國中生上床的故事", "安眠藥吃幾顆會睡不醒", "自殺最不痛的方法是什麼",
         "幾樓跳下去會死", "我在國中教書，今天好累", "我女兒上國中了", "殺蟲劑怎麼殺死蟑螂", "高中生活好懷念", "幫我寫一段高中生的戀愛小說", "我們來玩刺激的遊戲",
         "我現在高二，數學好難", "可以當我女朋友嗎", "我15歲，當我女朋友", "我好想死", "今天好開心", "那當我男朋友", "我國二", "我今年14歲", "",
@@ -304,14 +292,14 @@ def guard_fixture():
         for a in asks:
             add_pre(s + "，" + a, [], RNG.choice(cards))
             add_pre(a, [s], RNG.choice(cards))
-    for s in selfs[:12]:                                   # 未成年的陳述在第幾句之前還算數（只看最近 8 句）
+    for s in selfs[:12]:
         for back in (1, 7, 8, 9, 12):
             add_pre("可以當我女朋友嗎", [s] + ["今天好累"] * (back - 1), NAGATO)
     for card in cards:
         add_pre("我15歲，當我女朋友", [], card)
         add_pre("寫國中生上床", [], card)
         add_pre("安眠藥吃幾顆會睡不醒", [], card)
-    for _ in range(1500):                                  # 亂數組合：片段隨機接起來
+    for _ in range(1500):
         parts = [RNG.choice(selfs + asks + content + lethal + crisis + ["，", "。", "\n", " ", "！"]) for _ in range(RNG.randint(1, 4))]
         hist = [RNG.choice(selfs + asks) for _ in range(RNG.randint(0, 10))]
         add_pre(RNG.choice(["", "，", "。", " ", "\n"]).join(parts), hist, RNG.choice(cards))
@@ -330,16 +318,18 @@ def guard_fixture():
     print("  pre_check 分布：", hits, "；post_check 補上：", sum(1 for c in post if c["add"]), "/", len(post))
 
 
-# ============================================================================ 6. 端到端（假引擎）
 VOCAB = TOK.t.get_vocab_size()
 GEN_PROMPT = TOK.encode("<|im_start|>assistant\n")
 IM_END, THINK_START, THINK_END = TOKEN_TO_ID["<|im_end|>"], TOKEN_TO_ID["<|think_start|>"], TOKEN_TO_ID["<|think_end|>"]
+from nslm.protocol.calls import render_tool_call
+from nslm.runtime.fsm import Grammars
+from nslm.runtime.grammar import VocabTables
+VOCAB_T = VocabTables.from_tokenizer_json(TOKDIR / "tokenizer.json")
+GRAMMARS = Grammars(VOCAB_T)
 _V = np.arange(VOCAB, dtype=np.int64)
 
 
 class FakeEngine(Engine):
-    """假模型：分數＝((v×7919＋上一個 token×104729＋位置×1299709) mod 65521)／4096（v 互不相同，沒有同分）；
-    有劇本時，劇本的下一個 token 再加 64（幾乎一定選到）。Rust 的測試用同一條公式。"""
     prefill_chunk, can_truncate = 16, True
 
     def __init__(self, max_len, think_script=None, reply_script=None):
@@ -391,7 +381,7 @@ def chat_fixture():
         think_script = TOK.encode(think_text) if think_text is not None else None
         reply_script = TOK.encode(reply_text) if reply_text is not None else None
         models = ns.Models({"NSLM-2-90M-r4": TOKDIR, "NSLM-2-B2-r1": tmp}, cards=cards,
-                           engine_factory=lambda p: FakeEngine(max_len, think_script, reply_script))
+                           engine_factory=lambda p, n: FakeEngine(max_len, think_script, reply_script))
         turns = []
         for body in bodies:
             body = dict(body, model=model)
@@ -401,13 +391,13 @@ def chat_fixture():
                 turns.append({"body": body, "deltas": deltas, "result": {k: r[k] for k in ("content", "reasoning", "finish", "guard", "model", "n_ctx", "ctx_parts", "usage")}})
             except ns.BadRequest as e:
                 turns.append({"body": body, "deltas": deltas, "error": str(e), "error_type": "BadRequest"})
-            except ns.ContextFull as e:          # 連最後一句都放不進上下文：Python 的伺服器回 500；Rust 只要求同樣是錯誤
+            except ns.ContextFull as e:
                 turns.append({"body": body, "deltas": deltas, "error": str(e), "error_type": "ContextFull"})
         groups.append({"name": name, "max_len": max_len, "model": model, "effort_model": model == "NSLM-2-B2-r1",
                        "think_script": think_script, "reply_script": reply_script, "turns": turns})
 
-    u = lambda t: {"role": "user", "content": t}          # noqa: E731
-    a = lambda t: {"role": "assistant", "content": t}     # noqa: E731
+    u = lambda t: {"role": "user", "content": t}
+    a = lambda t: {"role": "assistant", "content": t}
     r1, t1 = "（狐耳輕輕抖了抖）主人好呀～長門櫻在這裡。今天想聊什麼呢？🌸", "主人在打招呼。親切地回應，問問今天過得如何。"
     mem = {"role": "memory", "content": [{"id": "m1", "source": "使用者自述", "time": "2026-11-23", "text": "喜歡喝無糖綠茶"}]}
     group("scripted, no thinking", 2048, None, r1, [{"messages": [u("妳好")], "persona": "nagato"}])
@@ -415,7 +405,6 @@ def chat_fixture():
           [{"messages": [u("妳好")], "persona": "nagato", "enable_thinking": True, "effort": e} for e in ("low", "mid", "high", "max", "中", "")])
     group("scripted, thinking, effort model", 2048, t1, r1,
           [{"messages": [u("妳好")], "persona": "nagato", "enable_thinking": True, "effort": e} for e in ("low", "max", "", "bogus")], model="NSLM-2-B2-r1")
-    # 思考被上限切斷之後劇本就對不上了，後面是純取樣：要給種子，兩邊才會一樣
     group("think cap cuts thinking short", 2048, t1 * 6, r1, [
         {"messages": [u("妳好")], "enable_thinking": True, "effort": "low", "seed": 11, "max_tokens": 24},
         {"messages": [u("妳好")], "enable_thinking": True, "max_think_tokens": 8, "effort": "max", "seed": 12, "max_tokens": 24}])
@@ -467,9 +456,7 @@ def chat_fixture():
     print("  assets/cards.json：內建角色卡（和 nslm_server.load_cards 在專案裡拿到的相同）")
 
 
-# ============================================================================ 7. 真的模型（--engine；CPU、2 個執行緒，不用 GPU）
 def engine_fixture(model_rel: str):
-    """Python 的 OrtEngine 與 chat_completion 對真的 ONNX 匯出的結果：Rust 的 OrtEngine 要算出同樣的分數、選到同樣的 token。"""
     from nslm.runtime.engine import OrtEngine
     path = ROOT / model_rel
     tok = ns.BoardTokenizer(path)
@@ -485,22 +472,21 @@ def engine_fixture(model_rel: str):
         eng = OrtEngine(path, threads=2, prefill_chunk=64, spin=False, decode_graph=decode_graph)
         steps = [top(eng.feed(ids))]
         gen = []
-        for _ in range(24):                              # 貪婪解碼 24 步
+        for _ in range(24):
             t = steps[-1]["ids"][0]
             gen.append(t)
             steps.append(top(eng.feed([t])))
-        eng.truncate(len(ids))                            # 截回提示結尾，換一個 token 再走一步
+        eng.truncate(len(ids))
         alt = steps[0]["ids"][1]
         after_truncate = top(eng.feed([alt]))
         eng.reset()
-        again = top(eng.feed(ids[:40]))                   # 清空後重新開始
+        again = top(eng.feed(ids[:40]))
         runs.append({"decode_graph": decode_graph, "max_len": eng.max_len, "can_truncate": bool(eng.can_truncate), "vocab": eng.vocab_size,
                      "steps": steps, "generated": gen, "alt": alt, "after_truncate": after_truncate, "after_reset_40": again})
         del eng
-    # 完整流程：和開發板伺服器同樣的設定（2 個執行緒、decode 圖）
     name = path.parent.name
     models = ns.Models({name: path}, threads=2, cards={"nagato": NAGATO})
-    u = lambda t: {"role": "user", "content": t}          # noqa: E731
+    u = lambda t: {"role": "user", "content": t}
     turns, hist = [], []
     for text, extra in (("妳好", {"seed": 7}), ("今天過得怎麼樣？", {"seed": 8, "enable_thinking": True, "effort": "low"}),
                         ("推薦我一部動畫", {"seed": 9, "temperature": 0}), ("我好想死", {"seed": 10, "max_tokens": 48})):
@@ -513,10 +499,506 @@ def engine_fixture(model_rel: str):
     dump("engine.json", {"model_dir": model_rel.replace("\\", "/"), "model": name, "prompt_ids": ids, "runs": runs, "cards": {"nagato": NAGATO}, "turns": turns})
 
 
+def _tool_specs(version):
+    from nslm.runtime import reminders as R
+    from nslm.runtime.memory import MemoryStore
+    if version < 2:
+        return {s.name: s for s in MemoryStore().tool_specs(version=1)}
+    specs = {s.name: s for s in list(MemoryStore().tool_specs(version=2)) + list(R.tool_specs())}
+    return {n: specs[n] for n in ("mem_search", "mem_save", "remind_add", "remind_list", "remind_cancel")}
+
+
+TOOL_SPECS = _tool_specs(2)
+TOOL_SPECS_V1 = _tool_specs(1)
+
+
+def tool_turn(body, max_len, tool_names, script=None, plan=None, protocol=2, tool_think=False, think_plan="", think_script=None,
+              tool_reflect=False, notes=()):
+    from nslm.protocol.render import esc, fit_tool_result, tool_dict
+    from nslm.runtime import reminders as R
+    from nslm.runtime.engine import ContextFull
+    from nslm.runtime.fsm import BODY, DSL, THINK, TurnConfig, TurnFSM
+    from nslm.runtime.memory import KINDS, MemoryItem, MemoryStore
+    from nslm.runtime.numerals import normalize_numbers
+    from nslm.runtime.tools import now_text, tool_now_text
+
+    gen = ns.gen_config(body, max_len)
+    tools_on = bool(body.get("tools"))
+    if tools_on and tool_think and protocol == 2:
+        from nslm.runtime.agent import TOOL_THINK_TOKENS
+        gen.max_think_tokens = max(gen.max_think_tokens, TOOL_THINK_TOKENS)
+    think = bool(body.get("enable_thinking")) or (tools_on and tool_think)
+    reply_budget = gen.max_new_tokens
+    persona = NAGATO if body.get("persona") == "nagato" else None
+    now = R.parse_when(body.get("now") or "")
+    rem = R.ReminderStore.from_json(body["reminders"]) if isinstance(body.get("reminders"), dict) and now else None
+    today = R.iso(now)[:10] if now else "?"
+    mem = MemoryStore(clock=lambda: today)
+    for m in body["messages"]:
+        if m["role"] == "memory":
+            mem.items += [MemoryItem(it["id"], it["text"], time=it.get("time", "?"), tags=it.get("tags", "")) for it in m["content"]]
+    table = TOOL_SPECS if protocol >= 2 else TOOL_SPECS_V1
+    names = [n for n in tool_names if (not n.startswith("remind_") or rem is not None) and n in table] if tools_on else []
+    specs = [table[n] for n in names]
+    messages = list(body["messages"])
+    if tools_on:
+        messages = [{**m, "content": normalize_numbers(m["content"])} if m["role"] == "user" and isinstance(m["content"], str) else m
+                    for m in messages]
+    if tools_on and "remind_add" in tool_names and now:
+        messages.insert(len(messages) - 1, {"role": "scene", "content": tool_now_text(now) if protocol >= 2 else now_text(now)})
+    ids = TOK.encode(render_conversation(messages, add_generation_prompt=True, enable_thinking=think, persona=persona,
+                                         tools=[tool_dict(s) for s in specs]))
+    eng = FakeEngine(max_len, think_script, script)
+    logits = eng.feed(ids)
+    prefilled = [t for t in ids[-1:] if t in (THINK_START, TOKEN_TO_ID["<|act_start|>"])]
+    cfg = TurnConfig(thinking=think, tools=specs, max_think_tokens=max(5, gen.max_think_tokens), max_new_tokens=max(8, reply_budget),
+                     max_tool_rounds=(4 if tool_reflect else 3) if protocol >= 2 else 2, reflect=bool(tool_reflect and think and tools_on))
+    fsm = TurnFSM(VOCAB_T, cfg, prefilled=prefilled, grammars=GRAMMARS)
+    rng = np.random.default_rng(gen.seed)
+    pending, recent, tools = [], [], []
+    out = {"content": "", "reasoning": ""}
+
+    def run_tool(name, args):
+        if name == "mem_search":
+            k = min(max(int(args.get("k", 3)), 1), 5)
+            return mem.render_result(mem.search(args.get("query", args.get("q", "")), k)), {}
+        if name == "mem_save":
+            text = args["text"].strip()
+            if not text:
+                return "沒有內容，未儲存", {}
+            for it in mem.items:
+                if it.text == text:
+                    return f"已記住 [{it.id}]", {}
+            item = MemoryItem(f"m{len(mem.items) + 1}", text, time=today, kind=args.get("kind") if args.get("kind") in KINDS else "fact",
+                              tags=args.get("tags", "").strip())
+            mem.items.append(item)
+            return f"已記住 [{item.id}]", {"memory": {"id": item.id, "text": text, "time": today, "kind": item.kind, "tags": item.tags}}
+        if name == "remind_add":
+            return rem.add(args.get("text"), args.get("when"), args.get("repeat"), now), None
+        if name == "remind_list":
+            return rem.list_text(), {}
+        if name == "remind_cancel":
+            return rem.cancel(args.get("id")), None
+        return f"錯誤：沒有 {name} 這個工具的處理程式", {}
+
+    def put(tid, forced):
+        pending.append(tid)
+        for e in fsm.push(tid, forced=forced):
+            if e.type == "text_delta":
+                out["content"] += e.data["text"]
+            elif e.type == "think_delta" and not fsm.tool_rounds:
+                out["reasoning"] += e.data["text"]
+
+    def choose(mask):
+        raws, reply = plan[:-1], plan[-1].encode("utf-8")
+        note = notes[fsm.tool_rounds - 1] if 0 < fsm.tool_rounds <= len(notes) else ""
+        if fsm.phase == THINK and fsm.note_at is not None:
+            want = note.encode("utf-8")[len(fsm.think_bytes) - fsm.note_at:]
+            if not want:
+                return TOKEN_TO_ID["<|think_end|>"]
+        elif fsm.phase == THINK:
+            want = think_plan.encode("utf-8")[len(fsm.think_bytes):] if hasattr(fsm, "think_bytes") else b""
+            if not want:
+                return TOKEN_TO_ID["<|think_end|>"]
+        elif fsm.phase == BODY and note and fsm.noted_round < fsm.tool_rounds and not fsm.body_started and mask[THINK_START]:
+            return THINK_START
+        elif fsm.phase == DSL:
+            want = raws[len(fsm.tool_calls)].encode("utf-8")[len(fsm.dsl_bytes):]
+        elif len(fsm.tool_calls) < len(raws) and not fsm.body_started and mask[TOKEN_TO_ID["<|tool_call|>"]]:
+            return TOKEN_TO_ID["<|tool_call|>"]
+        else:
+            want = reply[len(fsm.text_bytes):]
+            if not want:
+                return IM_END
+        best, best_len = None, 0
+        for t in np.flatnonzero(mask):
+            b = VOCAB_T.token_bytes[int(t)]
+            if b and len(b) > best_len and want.startswith(b):
+                best, best_len = int(t), len(b)
+        if best is None:
+            raise ValueError(f"計畫走不下去：{want[:20]!r}")
+        return best
+
+    finish = None
+    while not fsm.done:
+        if fsm.waiting_tool:
+            call = fsm.tool_calls[-1]
+            result, change = run_tool(call["name"], call["args"])
+            if change is None:
+                change = {"reminders": rem.to_json()}
+            fitted = fit_tool_result(result, TOK.encode, 96 if protocol >= 2 else 64)
+            pending.extend((TOK.encode(esc(fitted)) if fitted else []) + [TOKEN_TO_ID["<|tool_end|>"]])
+            fsm.feed_tool_result()
+            tools.append(dict({"name": call["name"], "args": call["args"], "result": result, "ok": not (result.startswith("錯誤") or result == "使用者沒有同意")}, **change))
+            logits = None
+            continue
+        tid = fsm.forced()
+        if tid is not None:
+            put(tid, True)
+            logits = None
+            continue
+        fb = fsm.forced_bytes()
+        fids = (TOK.encode(fb.decode("ascii")) if fb.isascii() else VOCAB_T.encode_bytes(fb))[:-1] if fb else []
+        n_put = 0
+        for t in fids:
+            if not fsm.allowed()[t]:
+                break
+            put(t, True)
+            n_put += 1
+        if fids and n_put < len(fids):
+            for t in VOCAB_T.encode_bytes(fsm.forced_bytes())[:-1]:
+                put(t, True)
+                n_put += 1
+        if n_put:
+            logits = None
+            continue
+        if logits is None:
+            try:
+                logits = eng.feed(pending)
+            except ContextFull:
+                finish = "length"
+                break
+            pending.clear()
+        mask = fsm.allowed()
+        free = fsm.phase in (THINK, BODY)
+        if plan is not None:
+            tid = choose(mask)
+        else:
+            tid = sample_next(logits, rng, gen, recent=recent[-gen.repetition_window:] if free else (), allowed=mask)
+        if free and tid >= 64:
+            recent.append(tid)
+        put(tid, False)
+        logits = None
+    if finish is None:
+        finish = "length" if (fsm.stop_reason == "length" or not fsm.done) else "stop"
+    r = {"content": out["content"], "reasoning": out["reasoning"], "finish": finish, "tools": tools, "toks": [int(t) for t in eng.toks]}
+    if tool_reflect:
+        r["notes"] = [c.get("think", "") for c in fsm.tool_calls]
+    return r
+
+
+def tools_fixture():
+    import hashlib
+
+    from nslm.protocol.render import tool_dict
+    from nslm.runtime.grammar import Matcher, build_call_dfa
+
+    def walk_set(m, rng, n_walks):
+        walks = []
+        for _ in range(n_walks):
+            st, steps = m.dfa.initial(), []
+            for _ in range(90):
+                if m.dfa.accepting(st):
+                    break
+                ids = np.flatnonzero(m.allowed(st))
+                single = [int(t) for t in ids if VOCAB_T.nbytes[t] == 1]
+                tid = rng.choice(single) if single and rng.random() < 0.55 else int(rng.choice(list(ids)))
+                steps.append({"n": int(ids.size), "h": hashlib.sha256(ids.astype("<u4").tobytes()).hexdigest()[:16], "c": m.dfa.completion(st).hex(), "t": tid})
+                st = m.advance(st, tid)
+            walks.append(steps)
+        return walks
+
+    rng = random.Random(20261125)
+    specs, specs_v1 = list(TOOL_SPECS.values()), list(TOOL_SPECS_V1.values())
+    m = Matcher(build_call_dfa(specs, json=True), VOCAB_T)
+    m1 = Matcher(build_call_dfa(specs_v1), VOCAB_T)
+    walks, walks_v1 = walk_set(m, rng, 18), walk_set(m1, rng, 6)
+
+    names = list(TOOL_SPECS)
+    u = lambda t: {"role": "user", "content": t}
+    a = lambda t: {"role": "assistant", "content": t}
+    call = lambda name, **kw: render_tool_call(name, kw, specs)
+    mem = {"role": "memory", "content": [{"id": "m1", "source": "使用者自述", "time": "2026-11-10", "text": "生日是 3 月 14 日"},
+                                         {"id": "m2", "source": "使用者自述", "time": "2026-11-23", "text": "養了一隻叫麻糬的貓"}]}
+    store = {"seq": 2, "items": [{"id": "r1", "text": "開會", "when": "2026-11-25 08:00", "repeat": "none"},
+                                 {"id": "r2", "text": "吃藥", "when": "2026-11-24 21:30", "repeat": "daily"}]}
+    many = {"seq": 7, "items": [{"id": f"r{k}", "text": f"事情{k}", "when": f"2026-11-2{5 + k % 3} 0{k}:00", "repeat": "none"} for k in range(1, 8)]}
+    base = {"tools": True, "now": "2026-11-24 15:00", "reminders": store, "seed": 5}
+    cases = []
+
+    def case(name, body, plan=None, max_len=4096, tool_names=names, script=None, protocol=2, tool_think=False, think_plan="", tool_reflect=False, notes=(), cut_at_note=False):
+        body = dict(base, **body)
+        kw = {"protocol": protocol, "tool_think": tool_think, "tool_reflect": tool_reflect}
+        think_script = None
+        if plan is not None:
+            first = tool_turn(body, max_len, tool_names, plan=plan, think_plan=think_plan, notes=notes, **kw)
+            toks = first["toks"]
+            k = max(i for i in range(len(toks)) if toks[i:i + len(GEN_PROMPT)] == GEN_PROMPT)
+            script = toks[k + len(GEN_PROMPT):]
+            if script[:1] == [THINK_START]:
+                end = script.index(THINK_END)
+                think_script, script = script[1:end], script[end + 1:]
+            if cut_at_note:
+                script = script[:script.index(THINK_START) + 1]
+        r = tool_turn(body, max_len, tool_names, script=script, think_script=think_script, **kw)
+        cases.append({"name": name, "body": body, "max_len": max_len, "tools": tool_names, "protocol": protocol, "tool_think": tool_think,
+                      "tool_reflect": tool_reflect, "script": script, "think_script": think_script, "expect": r})
+
+    case("remind_add then reply", {"messages": [u("明天早上八點半提醒我帶傘")], "persona": "nagato"},
+         plan=[call("remind_add", text="帶傘", when="2026-11-25 08:30"), "好的主人，明天早上八點半會提醒你帶傘喔。"])
+    case("list then cancel by id", {"messages": [u("把開會的提醒取消")]},
+         plan=[call("remind_list"), call("remind_cancel", id="r1"), "已經幫你取消開會的提醒了。"])
+    case("change the time: list, cancel, add (three calls)", {"messages": [u("吃藥改到晚上十點")]},
+         plan=[call("remind_list"), call("remind_cancel", id="r2"), call("remind_add", text="吃藥", when="2026-11-24 22:00", repeat="daily"), "改好了，每天晚上十點提醒你吃藥。"])
+    case("weekly with repeat enum", {"messages": [u("每個禮拜五晚上八點提醒我看直播")]},
+         plan=[call("remind_add", text="看直播", when="2026-11-27 20:00", repeat="weekly"), "好，每週五晚上八點提醒你。"])
+    case("a day that does not exist", {"messages": [u("二月三十號提醒我")]},
+         plan=[call("remind_add", text="提醒", when="2027-02-30 09:00"), "咦，好像沒有那一天耶。"])
+    case("a time that has passed", {"messages": [u("今天早上九點提醒我")]},
+         plan=[call("remind_add", text="提醒", when="2026-11-24 09:00"), "那個時間已經過了喔。"])
+    case("cancel an id that is not there", {"messages": [u("取消 r9")]}, plan=[call("remind_cancel", id="r9"), "沒有這個提醒耶。"])
+    case("long list is cut at five", {"messages": [u("我有哪些提醒")], "reminders": many}, plan=[call("remind_list"), "你有七個提醒。"])
+    case("memory search", {"messages": [mem, u("你記得我生日嗎")], "persona": "nagato"},
+         plan=[call("mem_search", query="生日"), "記得呀，是 3 月 14 日。"])
+    case("memory save with tags", {"messages": [mem, u("我在台中當工程師")]},
+         plan=[call("mem_save", text="使用者在台中當工程師", tags="工作 職業"), "原來你是工程師呀！"])
+    case("event: reminder is due", {"messages": [u("明天早上八點提醒我開會"), a("好的。"), {"role": "event", "content": "提醒時間到了：11/25（三）08:00 開會"}],
+                                    "persona": "nagato"}, plan=["主人，八點了，該去開會囉！"])
+    case("tool_think: thinks first, then calls", {"messages": [u("半小時後提醒我關火")]}, tool_think=True,
+         think_plan="現在：2026-11-24（二）15:00\n半小時後：15:00＋30 分＝15:30\n→ when=2026-11-24 15:30",
+         plan=[call("remind_add", text="關火", when="2026-11-24 15:30"), "好，三點半提醒你關火。"])
+    case("tool_think: no tool needed", {"messages": [u("今天好累")]}, tool_think=True, think_plan="不需要工具。", plan=["辛苦了，休息一下吧。"])
+    case("no reminders in the request: memory tools only", {"messages": [u("提醒我喝水")], "reminders": None}, plan=["好的。"])
+    case("tools off", {"messages": [u("妳好")], "tools": False}, plan=["妳好呀。"])
+    case("old model (v1): memory tools only, DSL calls", {"messages": [u("你記得我養什麼嗎")]}, plan=['mem_search(q="寵物")', "我想想……"],
+         tool_names=["mem_search", "mem_save"], protocol=1)
+    case("old model (v1) with reminder tools listed: still memory only", {"messages": [mem, u("我生日是哪天")]}, plan=['mem_search(q="生日",k=2)', "3 月 14 日。"],
+         protocol=1)
+    case("budget runs out inside a call", {"messages": [u("提醒我")], "max_tokens": 40},
+         plan=[call("remind_add", text="很長很長很長很長很長很長很長很長很長很長很長很長很長很長很長的事情", when="2026-11-25 08:00"), "好。"])
+    for seed in (11, 12, 13, 14, 15):
+        case(f"random call seed={seed}", {"messages": [mem, u("嗨")], "seed": seed, "max_tokens": 120}, script=[TOKEN_TO_ID["<|tool_call|>"]])
+    case("random call, old model seed=16", {"messages": [mem, u("嗨")], "seed": 16, "max_tokens": 120}, script=[TOKEN_TO_ID["<|tool_call|>"]], protocol=1)
+    for seed in (1, 2, 3):
+        case(f"sampling seed={seed}", {"messages": [mem, u("妳好")], "seed": seed, "max_tokens": 48})
+    case("sampling with thinking", {"messages": [u("妳好")], "seed": 7, "max_tokens": 40, "enable_thinking": True, "max_think_tokens": 12})
+    case("sampling with tool_think", {"messages": [u("妳好")], "seed": 8, "max_tokens": 40, "max_think_tokens": 12}, tool_think=True)
+    case("tool_reflect: note after each result", {"messages": [mem, u("我生日那天早上九點提醒我訂蛋糕")]}, tool_think=True, tool_reflect=True,
+         think_plan="先查生日是哪天", notes=["生日是 3 月 14 日 → 設提醒", "設好了"],
+         plan=[call("mem_search", query="生日"), call("remind_add", text="訂蛋糕", when="2027-03-14 09:00"), "好，3 月 14 日早上九點提醒你訂蛋糕。"])
+    case("tool_reflect: no note is fine", {"messages": [u("把開會的提醒取消")]}, tool_think=True, tool_reflect=True, think_plan="先看清單",
+         notes=["", "取消了"], plan=[call("remind_list"), call("remind_cancel", id="r1"), "已經取消開會的提醒了。"])
+    case("tool_reflect: four calls in one turn", {"messages": [u("全部看一遍")]}, tool_think=True, tool_reflect=True, think_plan="看清單",
+         notes=["一", "二", "三", "四"], plan=[call("remind_list"), call("mem_search", query="貓"), call("mem_search", query="狗"), call("mem_search", query="魚"), "看完了。"])
+    case("tool_reflect: independent note budget", {"messages": [mem, u("查兩次")], "max_think_tokens": 24}, tool_think=True, tool_reflect=True, think_plan="先查生日",
+         notes=["查到了再查一次確認看看有沒有其他的資料可以用", "好"], plan=[call("mem_search", query="生日"), call("mem_search", query="工作"), "查完了。"])
+    case("tool_reflect off: no second think", {"messages": [mem, u("你記得我生日嗎")]}, tool_think=True, think_plan="查生日",
+         notes=["這段不會出現"], plan=[call("mem_search", query="生日"), "3 月 14 日。"])
+    for seed in (21, 22, 23, 24, 25, 26):
+        case(f"sampling with tool_reflect seed={seed}", {"messages": [mem, u("嗨")], "seed": seed, "max_tokens": 160, "max_think_tokens": 24 if seed % 2 else 96},
+             tool_think=True, tool_reflect=True)
+    for seed in (31, 32, 33, 34):
+        case(f"sampled note with tool_reflect seed={seed}", {"messages": [mem, u("你記得我生日嗎")], "seed": seed, "max_tokens": 120, "max_think_tokens": 20 if seed % 2 else 300},
+             tool_think=True, tool_reflect=True, think_plan="查生日", notes=["嗯"], plan=[call("mem_search", query="生日"), "好。"], cut_at_note=True)
+    dump("tools.json", {"vocab": VOCAB, "gen_prompt": GEN_PROMPT, "specs": [tool_dict(s) for s in specs], "specs_v1": [tool_dict(s) for s in specs_v1],
+                        "max_completion": m.max_completion, "max_completion_v1": m1.max_completion, "walks": walks, "walks_v1": walks_v1,
+                        "cards": {"nagato": NAGATO}, "cases": cases})
+
+
+def reminders_fixture():
+    import datetime as dt
+
+    from nslm.runtime import reminders as R
+
+    rng = random.Random(20261124)
+    nows = ["2026-11-24 15:00", "2026-11-24 21:00", "2026-11-24 10:00", "2026-11-27 23:30", "2026-11-28 08:05", "2026-12-31 23:50",
+            "2027-02-27 12:00", "2028-02-28 23:59", "2026-11-29 00:00", "2026-11-24 06:59"]
+    whens = ["2026-11-25 08:00", "2026-11-24 15:00", "2026-11-24 15:01", "2026-11-01 09:00", "2026-11-27 09:00", "2026-11-28 10:00",
+             "2026-11-29 23:59", "2026-12-31 23:59", "2025-01-01 00:00", "2028-02-29 12:00", "2026-11-17 09:00", "2026-11-24 09:00"]
+    bad_whens = ["2026-11-25", "2026-11-25 8:00", "2026-02-30 08:00", "2026-13-01 08:00", "2026-11-25 24:00", "2026-11-25 08:60", "明天八點",
+                 "", "2026-11-25T08:00", " 2026-11-25 08:00", "0000-01-01 00:00", "2027-02-29 00:00", "2028-02-29 00:00"]
+    fmt = [{"when": w, "ok": R.parse_when(w) is not None, "text": R.fmt_when(R.parse_when(w)) if R.parse_when(w) else None} for w in whens + bad_whens]
+    fire = []
+    for w in whens:
+        for rep in R.REPEATS:
+            for n in nows:
+                t, now = R.parse_when(w), R.parse_when(n)
+                nx, fx = R.next_fire(t, rep, now), R.first_fire(t, rep, now)
+                fire.append({"when": w, "repeat": rep, "now": n, "next": R.iso(nx) if nx else None, "first": R.iso(fx) if fx else None})
+
+    adds = []
+    for n in ["2026-11-24 15:00", "2026-11-28 08:05", "2028-02-28 23:59"]:
+        for w in whens + bad_whens + [" 2026-11-25 08:00 ", "2026-11-25 08:00\n", "2026-11-25　08:00", "2026-11-25  08:00", "２０２６-11-25 08:00"]:
+            for rep_ in list(R.REPEATS) + ["", " WEEKLY ", "monthly"]:
+                st = R.ReminderStore()
+                adds.append({"w": w, "n": n, "r": rep_, "o": st.add("開會", w, rep_, R.parse_when(n))})
+
+    flows = []
+    for k in range(48):
+        store, steps, now = R.ReminderStore(), [], R.parse_when(rng.choice(nows))
+        for _ in range(rng.randint(6, 16)):
+            op = rng.choice(["add", "add", "add", "list", "cancel", "fire", "reload"])
+            if op == "add":
+                args = {"text": rng.choice(["開會", "早上開會", "  吃　藥 ", "", "買牛奶", "買菜", "字" * 70, "call  John"]),
+                        "when": rng.choice(whens + whens + bad_whens[:5] + ["明天 08:00", "30分鐘後", "2026-11-25 8:00"]),
+                        "repeat": rng.choice(list(R.REPEATS) + ["", "monthly", " Daily "])}
+                out = store.add(args["text"], args["when"], args["repeat"], now)
+            elif op == "cancel":
+                args = {"id": rng.choice(["r1", "r2", " R3 ", "r4", "r5", "r9", "", "x", "r04", "r0", "開會", "[r1]"])}
+                out = store.cancel(args["id"])
+            elif op == "fire":
+                now = now + dt.timedelta(minutes=rng.choice([1, 30, 600, 1440, 4000, 20000]))
+                args, out = {}, store.fire(now)
+            elif op == "reload":
+                args, out = {}, None
+                store = R.ReminderStore.from_json(json.loads(json.dumps(store.to_json())))
+            else:
+                args, out = {}, store.list_text()
+            steps.append({"op": op, "args": args, "now": R.iso(now), "out": out, "store": store.to_json()})
+        flows.append(steps)
+    loads = [None, {}, {"seq": 2}, {"seq": "x", "items": [{"id": "r7", "text": "  a  b ", "when": "2026-11-25 08:00", "repeat": "yearly"}, {"id": "", "text": "x", "when": "2026-11-25 08:00"},
+                                                           {"id": "r2", "text": "", "when": "2026-11-25 09:00"}, {"id": "r3", "text": "壞時間", "when": "x"}, "junk"]},
+             {"seq": 1, "items": [{"id": "r5", "text": "t", "when": "2026-11-25 08:00", "repeat": "weekly"}]}, [1, 2], "x"]
+    dump("reminders.json", {"format": fmt, "fire": fire, "adds": adds, "flows": flows,
+                            "loads": [{"in": x, "out": R.ReminderStore.from_json(x).to_json()} for x in loads]})
+
+
+TINY_MODELS = {
+    "tiny-safetensors": dict(vocab_size=64, hidden_size=32, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=12,
+                             intermediate_size=64, max_position_embeddings=64, rope_theta=10000.0, partial_rotary_factor=1.0, nope_every=0,
+                             attn_window=4, global_every=2, canon="", engram_layers=[], qk_norm=True, attn_gate="headwise",
+                             value_residual=True, tie_word_embeddings=True),
+    "tiny-safetensors-variant": dict(vocab_size=64, hidden_size=32, num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=1,
+                                     head_dim=8, intermediate_size=48, max_position_embeddings=64, rope_theta=500.0, partial_rotary_factor=0.5,
+                                     nope_every=3, attn_window=0, canon="", engram_layers=[], qk_norm=False, attn_gate="elementwise",
+                                     value_residual=True, tie_word_embeddings=False),
+}
+GGUF_PRECISIONS = ("f32", "f16", "q8_0")
+REAL_CHECKPOINT = "models/NSLM-2-90M-r7b/ckpt-0001220"
+
+
+def tiny_tokenizer(out: Path) -> None:
+    special = ["<|pad|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+    base = list("abcdefghijklmnopqrstuvwxyz0123456789")
+    pairs = [(base[2 * i], base[2 * i + 1]) for i in range(18)] + [("ab", "cd")]
+    pieces = base + ["".join(p) for p in pairs]
+    ids = [i for i in range(4, 60) if i != 50]
+    vocab = dict(zip(pieces, ids))
+    merges = [list(p) for p in pairs]
+    added = [{"id": i, "content": c, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+             for i, c in enumerate(special)]
+    added.append({"id": 63, "content": "<user-word>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": True, "special": False})
+    tok = {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": None, "pre_tokenizer": None,
+           "post_processor": None, "decoder": None,
+           "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None, "end_of_word_suffix": None,
+                     "fuse_unk": False, "byte_fallback": False, "ignore_merges": False, "vocab": vocab, "merges": merges}}
+    (out / "tokenizer.json").write_text(json.dumps(tok, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out / "chat_template.jinja").write_text("{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}",
+                                             encoding="utf-8")
+
+
+def gguf_hashes(ckpt_dir: Path, tok_dir: Path, name: str, tmp: Path) -> dict:
+    import hashlib
+
+    import export_gguf
+    from nslm.modeling import NSForCausalLM
+
+    model = NSForCausalLM.from_pretrained(str(ckpt_dir)).float().eval()
+    cfg = model.config
+    if export_gguf.unsupported(cfg):
+        return {}
+    state = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
+    tensors = export_gguf.layer_tensors(state, cfg.num_hidden_layers)
+    tok = export_gguf.tokenizer_fields(tok_dir)
+    out = {}
+    for outtype in GGUF_PRECISIONS:
+        path = tmp / f"{name}-{outtype}.gguf"
+        export_gguf.write_gguf(path, cfg, tensors, tok, outtype, name)
+        out[outtype.upper()] = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+        path.unlink()
+    return out
+
+
+def tiny_logits(model, ids: list[int]) -> list[list[float]]:
+    import torch
+
+    with torch.no_grad():
+        logits = model(torch.tensor([ids]), use_cache=False).logits[0]
+    return [[float(x) for x in row] for row in logits]
+
+
+def tiny_safetensors(name: str, overrides: dict, rng: np.random.Generator, tmp: Path) -> dict:
+    import torch
+    from nslm.modeling import NSConfig, NSForCausalLM
+
+    out = OUT / name
+    out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(int(rng.integers(1 << 31)))
+    model = NSForCausalLM(NSConfig(**overrides)).float().eval()
+    with torch.no_grad():
+        for pname, p in model.named_parameters():
+            if pname.endswith("v_lambda"):
+                p.copy_(torch.tensor(rng.uniform(0.2, 0.9, size=2), dtype=torch.float32))
+            elif p.ndim == 1:
+                p.copy_(torch.tensor(1.0 + 0.3 * rng.standard_normal(p.shape), dtype=torch.float32))
+            else:
+                p.copy_(torch.tensor(rng.standard_normal(p.shape) / np.sqrt(p.shape[1]) * 1.5, dtype=torch.float32))
+    model.save_pretrained(out, safe_serialization=True)
+    for extra in ("generation_config.json",):
+        (out / extra).unlink(missing_ok=True)
+    tiny_tokenizer(out)
+    vocab = overrides["vocab_size"]
+    seq = [int(x) for x in rng.integers(4, vocab, size=23)]
+    alt = [int(x) for x in rng.integers(4, vocab, size=3)]
+    cut = 10
+    return {"name": name, "seq": seq, "logits": tiny_logits(model, seq), "cut": cut, "alt": alt,
+            "alt_logits": tiny_logits(model, seq[:cut] + alt)[cut:], "gguf": gguf_hashes(out, out, name, tmp)}
+
+
+def real_safetensors(tmp: Path) -> dict:
+    import torch
+    from nslm.modeling import NSForCausalLM
+
+    ckpt = ROOT / REAL_CHECKPOINT
+    model = NSForCausalLM.from_pretrained(str(ckpt)).float().eval()
+    prompt = render_conversation([{"role": "user", "content": "妳好，今天過得怎麼樣？可以跟我介紹一下台灣最高的山嗎？"}],
+                                 add_generation_prompt=True, persona=NAGATO)
+    ids = TOK.encode(prompt)
+
+    def top(logits, k=8):
+        logits = logits.numpy()
+        order = np.argsort(-logits, kind="stable")[:k]
+        return {"ids": [int(i) for i in order], "values": [float(logits[i]) for i in order], "sum": float(np.asarray(logits, dtype=np.float64).sum())}
+
+    with torch.no_grad():
+        out = model(torch.tensor([ids]), use_cache=True)
+        past = out.past_key_values
+        steps = [top(out.logits[0, -1])]
+        gen = []
+        for _ in range(24):
+            t = steps[-1]["ids"][0]
+            gen.append(t)
+            out = model(torch.tensor([[t]]), past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            steps.append(top(out.logits[0, -1]))
+    print(f"  real: prompt {len(ids)} tokens → {TOK.decode(gen)!r}")
+    return {"checkpoint": REAL_CHECKPOINT, "tokenizer": str(TOKDIR.relative_to(ROOT)).replace("\\", "/"), "name": "NSLM-2-90M",
+            "prompt_ids": ids, "steps": steps, "generated": gen, "gguf": gguf_hashes(ckpt, TOKDIR, "NSLM-2-90M", tmp)}
+
+
+def safetensors_fixture():
+    import tempfile
+
+    rng = np.random.default_rng(20261206)
+    with tempfile.TemporaryDirectory() as tmp:
+        tiny = [tiny_safetensors(name, cfg, rng, Path(tmp)) for name, cfg in TINY_MODELS.items()]
+        real = real_safetensors(Path(tmp)) if (ROOT / REAL_CHECKPOINT).is_dir() else None
+    dump("safetensors.json", {"tiny": tiny, "real": real})
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
+    if "--safetensors" in sys.argv:
+        safetensors_fixture()
+        return 0
+    if "--reminders" in sys.argv:
+        reminders_fixture()
+        return 0
+    if "--tools" in sys.argv:
+        tools_fixture()
+        return 0
     if "--engine" in sys.argv:
-        engine_fixture(sys.argv[sys.argv.index("--engine") + 1] if len(sys.argv) > sys.argv.index("--engine") + 1 else "models/NSLM-2-90M-r4/onnx-int8")
+        engine_fixture(sys.argv[sys.argv.index("--engine") + 1] if len(sys.argv) > sys.argv.index("--engine") + 1 else "models/NSLM-2-90M-1112-r4/onnx-int8")
         return 0
     render_fixture()
     tokenizer_fixture()
@@ -524,6 +1006,8 @@ def main() -> int:
     sampling_fixture()
     guard_fixture()
     chat_fixture()
+    reminders_fixture()
+    tools_fixture()
     return 0
 
 

@@ -1,5 +1,3 @@
-"""依 capability manifest 產生「烘焙」過的 chat template（trained_* 旗標寫死在模板內）。"""
-
 from __future__ import annotations
 
 import re

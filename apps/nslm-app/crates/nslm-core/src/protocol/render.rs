@@ -1,22 +1,14 @@
-//! 對話模板（`src/nslm/protocol/render.py` 的移植）：輸出和 Python 版、`chat_template.jinja` 逐字相同。
-//!
-//! 訊息與角色卡用 `serde_json::Value`（和 Python 的 dict 對應；開了 serde_json 的 `preserve_order`，鍵的順序照原樣）。
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::tokens::{EMOTIONS, ESCAPE_CHAR};
 use super::{py_str, truthy};
 
-/// 角色卡欄位與顯示名稱（順序固定）
 pub const PERSONA_FIELDS: [(&str, &str); 6] =
     [("name", "名稱"), ("self_ref", "自稱"), ("user_ref", "稱呼使用者"), ("style", "語氣"), ("background", "背景"), ("boundaries", "界線")];
-/// 推理強度：代號 → 顯示用的中文
 pub const THINK_EFFORTS: [(&str, &str); 4] = [("low", "低"), ("mid", "中"), ("high", "高"), ("max", "最高")];
-/// 思考的硬上限（token）
-pub const THINK_HARD_CAP: usize = 4096;
-/// 每個強度大約想多深（token）；不是截斷線
-pub const THINK_EFFORT_DEPTH: [(&str, usize); 4] = [("low", 64), ("mid", 256), ("high", 1024), ("max", THINK_HARD_CAP)];
+pub const THINK_HARD_CAP: usize = 512;
+pub const THINK_EFFORT_DEPTH: [(&str, usize); 4] = [("low", 64), ("mid", 128), ("high", 256), ("max", THINK_HARD_CAP)];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -26,7 +18,6 @@ fn err<T>(msg: impl Into<String>) -> Result<T, RenderError> {
     Err(RenderError(msg.into()))
 }
 
-/// `render_conversation`／`render_system` 的參數（和 Python 的關鍵字參數同名）
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RenderOptions {
@@ -61,7 +52,6 @@ impl Default for RenderOptions {
     }
 }
 
-/// `render_message` 的參數
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct MessageOptions {
@@ -79,7 +69,6 @@ impl Default for MessageOptions {
     }
 }
 
-/// 不受信任的文字一律跳脫 `<|`。
 pub fn esc(text: &str) -> String {
     text.replace("<|", &format!("<{ESCAPE_CHAR}|"))
 }
@@ -88,7 +77,6 @@ fn esc_value(v: &Value) -> String {
     esc(&py_str(v))
 }
 
-/// low／mid／high／max 或 低／中／高／最高 → 顯示用的中文；其他 → None（不渲染）。
 pub fn effort_label(effort: Option<&Value>) -> Option<&'static str> {
     let e = effort.filter(|v| truthy(v))?.as_str()?;
     THINK_EFFORTS.iter().find(|(k, label)| *k == e || *label == e).map(|(_, label)| *label)
@@ -98,7 +86,6 @@ fn get<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
     obj.as_object().and_then(|o| o.get(key))
 }
 
-/// `d[key]`：沒有這個鍵在 Python 是 KeyError
 fn need<'a>(obj: &'a Value, key: &str) -> Result<&'a Value, RenderError> {
     get(obj, key).ok_or_else(|| RenderError(format!("KeyError: '{key}'")))
 }
@@ -162,7 +149,6 @@ fn reply_text(content: Option<&Value>, enable_actions: bool) -> Result<String, R
     Ok(out)
 }
 
-/// memory／event／scene：字串原樣（跳脫），或條目的陣列 `- [id|來源|時間] 文字`
 fn data_text(content: Option<&Value>) -> Result<String, RenderError> {
     match content {
         Some(Value::String(s)) => Ok(esc(s)),
@@ -263,7 +249,6 @@ pub fn render_message(m: &Value, o: &MessageOptions) -> Result<String, RenderErr
                     out.push_str(&format!("<|think_start|>{}<|think_end|>", esc_value(r)));
                 }
             }
-            // lead=False：這一輪當時沒開動作（逐輪開關）
             if o.enable_actions && o.lead_action && get(m, "lead").map_or(true, truthy) {
                 let action = match get_truthy(m, "action") {
                     Some(a) => action_text(a)?,
@@ -278,6 +263,11 @@ pub fn render_message(m: &Value, o: &MessageOptions) -> Result<String, RenderErr
                 for tc in calls.as_array().into_iter().flatten() {
                     let result = get(tc, "result").map_or_else(String::new, esc_value);
                     out.push_str(&format!("<|tool_call|>{}<|tool_result|>{result}<|tool_end|>", esc_value(need(tc, "raw")?)));
+                    if o.enable_thinking && (!o.drop_history_thinking || o.last) {
+                        if let Some(think) = get_truthy(tc, "think") {
+                            out.push_str(&format!("<|think_start|>{}<|think_end|>", esc_value(think)));
+                        }
+                    }
                 }
             }
             out.push_str(&reply_text(get(m, "content"), o.enable_actions)?);
@@ -301,7 +291,6 @@ pub fn generation_prompt(enable_thinking: bool, enable_actions: bool, lead_actio
     format!("<|im_start|>assistant\n{prefill}")
 }
 
-/// 整段渲染（和 `tokenizer.apply_chat_template(..., tokenize=False)` 相同）。
 pub fn render_conversation(messages: &[Value], o: &RenderOptions) -> Result<String, RenderError> {
     let (system, msgs) = match messages.first() {
         Some(first) if need(first, "role")?.as_str() == Some("system") => (get(first, "content"), &messages[1..]),

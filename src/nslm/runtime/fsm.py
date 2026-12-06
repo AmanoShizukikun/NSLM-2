@@ -1,28 +1,6 @@
-"""一輪 assistant 回覆的 token 層級狀態機（nslm-chat/1.1）：同一份規則同時是
-
-1. 受限解碼：`allowed()` 回傳下一步允許的 token 遮罩，取樣前套上去，不合法的輸出在取樣層就不可能出現；
-2. 語法制導翻譯：`push()` 每吃一個 token 就吐出事件（文字、思考、表情、手勢、意圖動作、工具呼叫），
-   前端照事件驅動 3D／Live2D，不需要再解析文字；
-3. 驗證器：`push(..., check=True)` 遇到不允許的 token 會丟 FsmViolation，可以拿來檢查沒有受限解碼的輸出。
-
-一輪的文法（方括號＝依模式有或沒有）：
-
-    turn := [THINK] [LEAD] TOOL* BODY <|im_end|>
-    THINK := <|think_start|> 文字 <|think_end|>                 思考開：一定有；思考關：不可能出現
-    LEAD  := <|act_start|> (none | 技能呼叫) <|act_end|>          動作開：回覆開頭的意圖動作，一輪一個
-    TOOL  := <|tool_call|> 工具呼叫 <|tool_result|> 結果 <|tool_end|>   結果與 <|tool_end|> 由執行端寫入
-    BODY  := (文字 | <|emo_*|> | <|act_start|> 手勢呼叫 <|act_end|>)*   表情與手勢只在動作開時允許
-
-保證（對任何 logits 都成立，包含隨機權重的模型）：
-- 控制 token 的順序永遠符合上面的文法；關閉的通道不會出現。
-- 每個呼叫都符合規格（名稱、參數順序、型別、列舉值），不會有解析錯誤。
-- 文字、思考與字串參數永遠是合法的 UTF-8，不會輸出半個字。
-- 一定會結束：思考與整輪都有 token 上限，快用完時改走最短的合法結尾，不會留下沒關的區塊。
-"""
-
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -34,7 +12,7 @@ from nslm.protocol.special_tokens import EMOTIONS, ID_TO_EMOTION, TOKEN_TO_ID
 from .grammar import TEXT_BYTES, U8_DEAD, Matcher, VocabTables, build_call_dfa
 
 START, THINK, DSL, BODY, TOOLWAIT, DONE = range(6)
-_PEND = {0: 0, 1: 1, 2: 2, 3: 3, 4: 2, 5: 2, 6: 3, 7: 3}     # 各 UTF-8 狀態還差幾個位元組
+_PEND = {0: 0, 1: 1, 2: 2, 3: 3, 4: 2, 5: 2, 6: 3, 7: 3}
 
 T_IM_END, T_THINK_S, T_THINK_E = TOKEN_TO_ID["<|im_end|>"], TOKEN_TO_ID["<|think_start|>"], TOKEN_TO_ID["<|think_end|>"]
 T_ACT_S, T_ACT_E = TOKEN_TO_ID["<|act_start|>"], TOKEN_TO_ID["<|act_end|>"]
@@ -50,17 +28,22 @@ class FsmViolation(ValueError):
 @dataclass
 class TurnConfig:
     thinking: bool = False
-    actions: bool = False                          # 動作模式：開頭的意圖動作＋夾在文字中間的表情／手勢
-    skills: Sequence[CallSpec] = ()                # 動作模式可用的技能；cue=True 的可以當手勢夾在文字中間
-    emotions: Sequence[str] = tuple(EMOTIONS)      # 這個角色的 rig 支援哪些表情
-    tools: Sequence[CallSpec] = ()                 # 可用工具；空的＝工具關閉
-    lead_action: bool = True                       # 動作開時，回覆開頭一定要有意圖動作區塊（可以是 none）
-    max_think_tokens: int = 96                     # 硬上限（安全網）；用推理強度訓練的模型由執行端給 4096（protocol.render.THINK_HARD_CAP）
+    actions: bool = False
+    skills: Sequence[CallSpec] = ()
+    emotions: Sequence[str] = tuple(EMOTIONS)
+    tools: Sequence[CallSpec] = ()
+    lead_action: bool = True
+    max_think_tokens: int = 96
     min_think_tokens: int = 1
-    think_loop_window: int = 16                    # 思考的迴圈看門狗：同一段 16 個 token 重複出現 think_loop_repeats 次就收尾
-    think_loop_repeats: int = 3                    # （上限放到 4096 以後，失控的重複不能一路寫到上限；0＝關閉）
-    max_new_tokens: int = 256                      # 思考以外，模型這一輪最多產生幾個 token（含動作與工具呼叫）
+    think_loop_window: int = 16
+    think_loop_repeats: int = 3
+    body_loop_window: int = 16
+    body_loop_repeats: int = 3
+    max_new_tokens: int = 256
     max_tool_rounds: int = 2
+    reflect: bool = False
+    reflect_tokens: int = 64
+    force_tool: str = ""
     max_cues: int = 8
     min_text_tokens: int = 1
 
@@ -69,34 +52,32 @@ class TurnConfig:
 class TurnResult:
     final_text: str
     reasoning: Optional[str]
-    action: Optional[Call]                         # 開頭的意圖動作（none 或沒開動作時是 None）
+    action: Optional[Call]
     action_raw: Optional[str]
-    cues: List[Dict[str, Any]]                     # [{"type": "emotion"|"gesture", "char": 位置, ...}]
-    tool_calls: List[Dict[str, Any]]               # [{"name", "args", "raw"}]
-    stop_reason: str                               # eos／length
+    cues: List[Dict[str, Any]]
+    tool_calls: List[Dict[str, Any]]
+    stop_reason: str
     think_tokens: int
     gen_tokens: int
-    forced_tokens: int                             # 文法只剩一條路、不需要模型決定的 token 數
-    think_looped: bool = False                     # 思考被迴圈看門狗收尾（重複的同一段）
+    forced_tokens: int
+    think_looped: bool = False
 
 
 class Grammars:
-    """呼叫自動機與它們的 token 遮罩快取。技能、工具、場景沒變時，跨輪重用。"""
-
     def __init__(self, vocab: VocabTables, max_entries: int = 16):
         self.vocab, self.max_entries = vocab, max_entries
         self._cache: Dict[Tuple, Optional[Matcher]] = {}
 
-    def get(self, specs: Sequence[CallSpec], allow_none: bool) -> Optional[Matcher]:
+    def get(self, specs: Sequence[CallSpec], allow_none: bool, json: bool = False) -> Optional[Matcher]:
         specs = tuple(usable_specs(specs))
         if not specs and not allow_none:
             return None
-        key = (specs, allow_none)
+        key = (specs, allow_none, json)
         m = self._cache.get(key)
         if m is None:
             if len(self._cache) >= self.max_entries:
                 self._cache.pop(next(iter(self._cache)))
-            m = Matcher(build_call_dfa(specs, allow_none), self.vocab)
+            m = Matcher(build_call_dfa(specs, allow_none, json=json), self.vocab)
             self._cache[key] = m
         return m
 
@@ -112,9 +93,12 @@ class TurnFSM:
         self.tool_specs = usable_specs(cfg.tools)
         self.m_lead = g.get(self.lead_specs, True) if (cfg.actions and cfg.lead_action) else None
         self.m_cue = g.get(self.cue_specs, False) if cfg.actions else None
-        self.m_tool = g.get(self.tool_specs, False)
+        self.m_tool = g.get(self.tool_specs, False, json=bool(self.tool_specs) and all(sp.json for sp in self.tool_specs))
+        forced = [sp for sp in self.tool_specs if sp.name == cfg.force_tool] if cfg.force_tool else []
+        if cfg.force_tool and not forced:
+            raise ValueError(f"指定的工具不在這一輪的工具表裡：{cfg.force_tool}")
+        self.m_force = g.get(forced, False, json=forced[0].json) if forced else None
         self.emo_ids = [TOKEN_TO_ID[f"<|emo_{e}|>"] for e in cfg.emotions] if cfg.actions else []
-        # 收尾需要的 token 數上限：區塊裡最短的合法結尾＋結束 token＋<|im_end|>
         self._lead_need = (self.m_lead.max_completion + 3) if self.m_lead else 0
         self._cue_need = (self.m_cue.max_completion + 2) if self.m_cue else 0
         self._tool_need = (self.m_tool.max_completion + 2) if self.m_tool else 0
@@ -128,18 +112,26 @@ class TurnFSM:
         self.think_done = not cfg.thinking
         self.lead_done = self.m_lead is None
         self.think_count = self.spent = self.gen_count = self.forced_count = 0
-        self.think_ids: List[int] = []            # 思考的 token（迴圈看門狗用）
+        self.think_ids: List[int] = []
         self.think_windows: Dict[int, int] = {}
         self.think_looped = False
+        self.body_ids: List[int] = []
+        self.body_windows: Dict[int, int] = {}
+        self.body_looped = False
+        self.note_at: Optional[int] = None
+        self.note_count = 0
+        self.noted_round = 0
+        self.lead_think_len = 0
         self.text_tokens = self.tool_rounds = self.n_cues = 0
-        self.body_started = False                 # 進入 BODY 後出現過文字或提示：之後不能再呼叫工具
+        self.tools_closed = False
+        self.body_started = False
         self.emo_since_text = self.gesture_since_text = False
         self.dsl_kind = ""
         self.dsl_state = None
         self.dsl_matcher: Optional[Matcher] = None
         self.dsl_bytes = bytearray()
         self.text_bytes, self.think_bytes = bytearray(), bytearray()
-        self.text_emitted = self.think_emitted = 0        # 已經送出事件的位元組數
+        self.text_emitted = self.think_emitted = 0
         self.text_chars = 0
         self.action: Optional[Call] = None
         self.action_raw: Optional[str] = None
@@ -147,27 +139,34 @@ class TurnFSM:
         self.tool_calls: List[Dict[str, Any]] = []
         self.stop_reason = ""
         self.budget_closed = False
-        for t in prefilled:                        # add_generation_prompt 已經寫進 prompt 的控制 token
+        self.force_used = False
+        for t in prefilled:
             self.push(t, count=False)
 
-    # ---------------------------------------------------------------- 預算
     @property
     def remaining(self) -> int:
         return self.cfg.max_new_tokens - self.spent
 
+    @staticmethod
+    def _repeats(ids: List[int], windows: Dict[int, int], tid: int, w: int, n: int) -> bool:
+        if not n or w <= 0:
+            return False
+        ids.append(tid)
+        if len(ids) < w:
+            return False
+        key = hash(tuple(ids[-w:]))
+        windows[key] = windows.get(key, 0) + 1
+        return windows[key] >= n
+
     def _watch_think_loop(self, tid: int) -> None:
-        """同一段 W 個 token 在思考裡出現第 N 次＝重複迴圈：下一個合法位置強制 <|think_end|>（不是長度截斷，是失控保護）。"""
         c = self.cfg
-        if not c.think_loop_repeats or c.think_loop_window <= 0:
-            return
-        self.think_ids.append(tid)
-        w = c.think_loop_window
-        if len(self.think_ids) >= w:
-            key = hash(tuple(self.think_ids[-w:]))
-            n = self.think_windows.get(key, 0) + 1
-            self.think_windows[key] = n
-            if n >= c.think_loop_repeats:
-                self.think_looped = True
+        if self._repeats(self.think_ids, self.think_windows, tid, c.think_loop_window, c.think_loop_repeats):
+            self.think_looped = True
+
+    def _watch_body_loop(self, tid: int) -> None:
+        c = self.cfg
+        if self._repeats(self.body_ids, self.body_windows, tid, c.body_loop_window, c.body_loop_repeats):
+            self.body_looped = True
 
     def _text_mask(self, mode: str) -> np.ndarray:
         key = (self.u8, mode)
@@ -183,7 +182,6 @@ class TurnFSM:
         return m
 
     def _free(self, tight: bool) -> np.ndarray:
-        """文字／思考通道允許的一般 token。tight：預算快用完，只能把字補完或停在字元邊界。"""
         if not tight:
             return self._text_mask("normal")
         return self._text_mask("complete" if self.u8 else "boundary")
@@ -193,7 +191,6 @@ class TurnFSM:
         m[tid] = True
         return m
 
-    # ---------------------------------------------------------------- 允許的下一個 token
     def allowed(self) -> np.ndarray:
         c = self.cfg
         if self.phase == START:
@@ -203,25 +200,33 @@ class TurnFSM:
                 return self._only(T_ACT_S)
             self.phase = BODY
         if self.phase == THINK:
-            left = c.max_think_tokens - self.think_count
+            if self.note_at is not None:
+                left = c.reflect_tokens - self.note_count
+            else:
+                left = c.max_think_tokens - self.think_count
             if (left <= 0 or self.think_looped) and self.u8 == 0:
                 return self._only(T_THINK_E)
             m = self._free(tight=left <= 3).copy()
-            if self.u8 == 0 and self.think_count >= c.min_think_tokens:
+            wrote = self.note_count >= 1 if self.note_at is not None else self.think_count >= c.min_think_tokens
+            if self.u8 == 0 and wrote:
                 m[T_THINK_E] = True
             return m
         if self.phase == DSL:
             dfa = self.dsl_matcher.dfa
             if dfa.accepting(self.dsl_state):
                 return self._only(T_TOOL_R if self.dsl_kind == "tool" else T_ACT_E)
-            if self.remaining <= self.dsl_matcher.max_completion + 2:   # 預算快用完：逐位元組走最短的合法結尾
+            if self.remaining <= self.dsl_matcher.max_completion + 2:
                 self.budget_closed = True
                 return self._only(int(self.vocab.byte_token[dfa.completion(self.dsl_state)[0]]))
             return self.dsl_matcher.allowed(self.dsl_state)
         if self.phase == BODY:
             rem = self.remaining
+            if self.force_pending:
+                return self._only(T_TOOL_C)
             if rem <= 1 and self.u8 == 0:
                 self.budget_closed = True
+                return self._only(T_IM_END)
+            if self.body_looped and self.u8 == 0:
                 return self._only(T_IM_END)
             m = self._free(tight=rem <= 4).copy()
             if self.u8 == 0:
@@ -232,14 +237,15 @@ class TurnFSM:
                         m[self.emo_ids] = True
                     if self.m_cue is not None and not self.gesture_since_text and rem > self._cue_need + 4:
                         m[T_ACT_S] = True
-                if (self.m_tool is not None and not self.body_started and self.tool_rounds < c.max_tool_rounds
-                        and rem > self._tool_need + 4):
+                if (self.m_tool is not None and not self.body_started and not self.tools_closed
+                        and self.tool_rounds < c.max_tool_rounds and rem > self._tool_need + 4):
                     m[T_TOOL_C] = True
+                if c.reflect and not self.body_started and self.tool_rounds > self.noted_round:
+                    m[T_THINK_S] = True
             return m
         raise RuntimeError("TOOLWAIT／DONE 狀態沒有下一個 token：先呼叫 feed_tool_result() 或結束這一輪")
 
     def forced(self) -> Optional[int]:
-        """文法只剩一條路時回傳那個 token（不需要模型算 logits 來決定）。"""
         if self.phase in (TOOLWAIT, DONE):
             return None
         m = self.allowed()
@@ -248,8 +254,6 @@ class TurnFSM:
         return None
 
     def forced_bytes(self) -> bytes:
-        """呼叫區塊裡「只有一種寫法」的那一段位元組（例如 `sit(` 之後的 `target=`，或唯一的列舉值）。
-        這一段不需要模型決定：執行端用 tokenizer 切成 token（任何切法都合法），和上一個 token 一起批次前饋。"""
         if self.phase != DSL:
             return b""
         d, st, out = self.dsl_matcher.dfa, self.dsl_state, bytearray()
@@ -259,7 +263,6 @@ class TurnFSM:
             st = d.norm(t)
         return bytes(out)
 
-    # ---------------------------------------------------------------- 吃一個 token
     def push(self, tid: int, check: bool = True, count: bool = True, forced: bool = False) -> List[Event]:
         if self.phase in (TOOLWAIT, DONE):
             raise FsmViolation("token_after_done" if self.phase == DONE else "token_while_waiting_tool", tid)
@@ -270,27 +273,39 @@ class TurnFSM:
             self.gen_count += 1
             self.forced_count += int(forced)
             if self.phase == THINK or tid == T_THINK_S:
-                pass                                       # 思考有自己的額度，不算進 max_new_tokens
+                pass
+            elif tid in (T_TOOL_C, T_TOOL_R) or (self.phase == DSL and self.dsl_kind == "tool"):
+                pass
             else:
                 self.spent += 1
         if tid == T_THINK_S:
+            self.think_ids, self.think_windows, self.think_looped = [], {}, False
+            if self.think_done:
+                self.note_at, self.note_count = len(self.think_bytes), 0
+                ev.append(Event("think_delta", {"text": chr(10), "note": True}))
             self.phase = THINK
         elif tid == T_THINK_E:
-            self.think_done, self.phase = True, START
             self._flush(ev, think=True)
+            if self.note_at is not None:
+                self.tool_calls[-1]["think"] = bytes(self.think_bytes[self.note_at:self.think_emitted]).decode("utf-8")
+                self.note_at, self.noted_round = None, self.tool_rounds
+            else:
+                self.lead_think_len = self.think_emitted
+            self.think_done, self.phase = True, START
         elif tid == T_ACT_S:
             lead = not self.lead_done
             self._open("lead" if lead else "cue", self.m_lead if lead else self.m_cue)
         elif tid == T_ACT_E:
             self._close_block(ev)
         elif tid == T_TOOL_C:
-            self._open("tool", self.m_tool)
+            self._open("tool", self.m_force if self.force_pending else self.m_tool)
+            self.force_used = True
         elif tid == T_TOOL_R:
             self._close_block(ev)
         elif tid == T_IM_END:
             self._flush(ev, think=False)
             self.phase = DONE
-            self.stop_reason = "length" if self.budget_closed else "eos"
+            self.stop_reason = "loop" if self.body_looped else "length" if self.budget_closed else "eos"
             ev.append(Event("done", {"stop_reason": self.stop_reason}))
         elif tid in ID_TO_EMOTION:
             self.n_cues += 1
@@ -313,6 +328,7 @@ class TurnFSM:
                     raise FsmViolation("invalid_utf8", tid)
                 if self.phase == THINK:
                     self.think_count += 1
+                    self.note_count += self.note_at is not None
                     self.think_bytes += data
                     self._watch_think_loop(tid)
                     self._flush(ev, think=True)
@@ -322,6 +338,7 @@ class TurnFSM:
                     self.body_started = True
                     self.emo_since_text = self.gesture_since_text = False
                     self.text_bytes += data
+                    self._watch_body_loop(tid)
                     self._flush(ev, think=False)
         return ev
 
@@ -335,7 +352,7 @@ class TurnFSM:
     def _close_block(self, ev: List[Event]) -> None:
         raw = bytes(self.dsl_bytes).decode("utf-8")
         specs = {"lead": self.lead_specs, "cue": self.cue_specs, "tool": self.tool_specs}[self.dsl_kind]
-        call = validate_call(parse_call(raw), specs)        # 受限解碼下一定合法；不合法代表自動機有 bug
+        call = validate_call(parse_call(raw), specs, require_one_of=self.dsl_kind != "tool")
         if self.dsl_kind == "lead":
             self.lead_done, self.action, self.action_raw = True, call, raw
             self.phase = START
@@ -354,15 +371,17 @@ class TurnFSM:
             ev.append(Event("tool_call", dict(rec)))
 
     def feed_tool_result(self) -> None:
-        """執行端已經把工具結果與 <|tool_end|> 寫進上下文。"""
         if self.phase != TOOLWAIT:
             raise RuntimeError("目前沒有在等工具結果")
         self.tool_rounds += 1
         self.phase = BODY
 
+    def close_tools(self) -> None:
+        self.tools_closed = True
+
     def _flush(self, ev: List[Event], think: bool) -> None:
         if self.u8 != 0:
-            return                                          # 半個字先不送
+            return
         buf, done = (self.think_bytes, self.think_emitted) if think else (self.text_bytes, self.text_emitted)
         if len(buf) > done:
             s = bytes(buf[done:]).decode("utf-8")
@@ -391,13 +410,17 @@ class TurnFSM:
         return self.phase == DONE
 
     @property
+    def force_pending(self) -> bool:
+        return self.m_force is not None and not self.force_used
+
+    @property
     def waiting_tool(self) -> bool:
         return self.phase == TOOLWAIT
 
     def result(self) -> TurnResult:
         return TurnResult(
             final_text=bytes(self.text_bytes[:self.text_emitted]).decode("utf-8"),
-            reasoning=bytes(self.think_bytes[:self.think_emitted]).decode("utf-8") if self.cfg.thinking else None,
+            reasoning=bytes(self.think_bytes[:self.lead_think_len]).decode("utf-8") if self.cfg.thinking else None,
             action=self.action, action_raw=self.action_raw, cues=list(self.cues), tool_calls=list(self.tool_calls),
             stop_reason=self.stop_reason or "incomplete", think_tokens=self.think_count, gen_tokens=self.gen_count,
             forced_tokens=self.forced_count, think_looped=self.think_looped)

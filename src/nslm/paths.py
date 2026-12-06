@@ -1,9 +1,3 @@
-"""倉庫路徑。
-
-設定檔裡的相對路徑（tokenizer、資料、checkpoint）一律相對於**倉庫根目錄**，與目前所在的資料夾無關。
-命令列參數的路徑則照一般習慣，相對於目前的資料夾。
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,11 +15,10 @@ RESULTS = DOCS / "results"
 PathLike = Union[str, Path]
 
 
-LEGACY_PREFIXES = {"artifacts/tokenizer/": "models/tokenizer/"}  # 結構重整前（NS-LM-v3/）的設定檔與 run_config.json
+LEGACY_PREFIXES = {"artifacts/tokenizer/": "models/tokenizer/"}
 
 
 def repo_path(p: PathLike) -> Path:
-    """絕對路徑原樣回傳；相對路徑接在倉庫根目錄後面。舊結構的路徑會對應到新位置。"""
     p = Path(p)
     if p.is_absolute():
         return p
@@ -40,16 +33,10 @@ def available_configs(kind: str) -> List[str]:
     return sorted(f.stem for f in (CONFIGS / kind).glob("*.yaml"))
 
 
-# 改名前的短名（NSLM-2 命名：<專案>-<參數量>；預訓練輸出加 -Base）
-CONFIG_ALIASES = {"model": {"ns-edge-s": "nslm-2-90m", "ns-m": "nslm-2-250m"}}
+CONFIG_ALIASES = {"model": {"ns-edge-s": "nslm-2-90m", "nslm-2-90m-v3": "nslm-2-90m"}}
 
 
 def config_path(kind: str, name: PathLike) -> Path:
-    """設定檔可以寫短名或路徑。
-
-    `nslm-2-90m` 對應 `configs/model/nslm-2-90m.yaml`；舊名 `ns-edge-s` 也還能用。
-    相對路徑會先從目前的資料夾找，找不到再從倉庫根目錄找。
-    """
     p = Path(CONFIG_ALIASES.get(kind, {}).get(str(name), name))
     for cand in (p, REPO / p, CONFIGS / kind / p, CONFIGS / kind / f"{p}.yaml"):
         if cand.is_file():
@@ -58,10 +45,6 @@ def config_path(kind: str, name: PathLike) -> Path:
 
 
 def resolve_checkpoint(p: PathLike) -> Path:
-    """接受 checkpoint 資料夾（含 model.safetensors），或整個訓練輸出資料夾。
-
-    給的是訓練輸出資料夾時：有標記為 final 的 checkpoint 就用它，否則用最新的。
-    """
     p = Path(p)
     if (p / "model.safetensors").exists() or (p / "model.onnx").exists():
         return p

@@ -1,14 +1,3 @@
-"""使用者記憶庫 v2（WebUI 用；設計見 docs/architecture/memory_system.md）。
-
-- 檔案卡（facts）：一個鍵一個現在有效的值（名字、生日、住處、工作…），每次都放進上下文；可以多值的鍵（過敏、喜歡、討厭）
-  用「鍵:值」當唯一鍵。雙時間戳：recorded_at（寫入時間）＋ valid_from／valid_to（在現實中成立的期間）；同一個鍵有新值時，
-  舊的那筆 valid_to＝現在，歷史保留。
-- 筆記（notes）：事件、心情、約定；用目前這句話以字元 bigram 搜出相關的前幾筆放進上下文。
-- 帳本（ledger.jsonl）：每輪對話與每次記憶增刪都追加，只增不改；「忘掉」只是讓那筆不再出現在視圖。
-- 策略：密碼、身分證、卡號、電話這類敏感資料不記。
-- 規則抽取 extract()：只抓明講的事實（「我住在台中」「我對花生過敏」「幫我記住…」），在回覆送完之後的背景執行。
-"""
-
 from __future__ import annotations
 
 import json
@@ -19,9 +8,11 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SENSITIVE = re.compile(r"密碼|password|驗證碼|身分證|身份證|[A-Z][12]\d{8}|09\d{2}-?\d{3}-?\d{3}|\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}|信用卡|卡號|帳號|提款")
+SENSITIVE = re.compile(r"密碼|password|驗證碼|身分證|身份證|[A-Z][12]\d{8}|09\d{2}-?\d{3}-?\d{3}|\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}|信用卡|卡號|帳號|提款"
+                       r"|passcode|pin code|credit card|card number|bank account|verification code|social security"
+                       r"|パスワード|暗証番号|クレジットカード|カード番号|口座番号|認証コード|マイナンバー")
 MULTI_KEYS = ("過敏", "喜歡", "討厭", "寵物", "重要的人")
 _WS = re.compile(r"\s+")
 _CJK = r"一-鿿"
@@ -38,9 +29,9 @@ def _grams(text: str) -> set:
 
 @dataclass
 class Fact:
-    key: str                     # 例如「住處」或「過敏:花生」
+    key: str
     value: str
-    text: str                    # 給模型看的句子（第三人稱）：「使用者住在台中」
+    text: str
     recorded_at: str = field(default_factory=now_iso)
     valid_from: str = field(default_factory=now_iso)
     valid_to: Optional[str] = None
@@ -63,7 +54,6 @@ class Note:
     id: str = field(default_factory=lambda: "n" + uuid.uuid4().hex[:8])
 
 
-# ----------------------------------------------------------------------------- 規則抽取
 _TERM = r"[^，。！？!?、,.\s~～]{1,12}"
 RULES: List[Tuple[re.Pattern, str, str]] = [
     (re.compile(rf"我(?:的)?生日(?:是|在)?\s*(\d{{1,2}}\s*月\s*\d{{1,2}}\s*[日號号]?)"), "生日", "使用者的生日是{v}"),
@@ -82,12 +72,11 @@ _BAD_VALUE = re.compile(r"^(?:你|妳|您|他|她|它|這|那|什麼|甚麼|啦|
 
 
 def extract(user_text: str) -> Dict[str, list]:
-    """從一句使用者訊息抽出明講的事實與筆記。回傳 {"facts": [(key, value, text)], "notes": [text]}。"""
     out: Dict[str, list] = {"facts": [], "notes": []}
     t = (user_text or "").strip()
     if not t or SENSITIVE.search(t) or len(t) > 400:
         return out
-    if re.search(r"[？?]\s*$", t) and not REMEMBER.search(t):    # 問句不是在陳述自己的事
+    if re.search(r"[？?]\s*$", t) and not REMEMBER.search(t):
         return out
     for rx, key, tmpl in RULES:
         for m in rx.finditer(t):
@@ -99,13 +88,12 @@ def extract(user_text: str) -> Dict[str, list]:
     m = REMEMBER.search(t)
     if m and not SENSITIVE.search(m.group(1)):
         out["notes"].append("使用者要記住：" + m.group(1).strip("。！!"))
-    if not out["notes"]:                                         # 已經整句「記住」了，約定就不再另記一則
+    if not out["notes"]:
         for m in PLAN.finditer(t):
             out["notes"].append(f"使用者說{m.group(1)}（{datetime.now():%Y-%m-%d} 說的）")
     return out
 
 
-# ----------------------------------------------------------------------------- 記憶庫
 class MemoryDB:
     def __init__(self, folder: Path):
         self.dir = Path(folder)
@@ -119,7 +107,6 @@ class MemoryDB:
             self.facts = [Fact(**f) for f in d.get("facts", [])]
             self.notes = [Note(**n) for n in d.get("notes", [])]
 
-    # ---- 持久化
     def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"facts": [asdict(f) for f in self.facts], "notes": [asdict(n) for n in self.notes]},
@@ -130,18 +117,17 @@ class MemoryDB:
         with open(self.ledger_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"t": now_iso(), "event": event, **data}, ensure_ascii=False) + "\n")
 
-    # ---- 寫入
     def set_fact(self, key: str, value: str, text: str, source: str = "使用者自述") -> Optional[Fact]:
         if SENSITIVE.search(text):
             return None
         with self.lock:
             cur = [f for f in self.facts if f.key == key and f.current]
             if any(f.value == value for f in cur):
-                return None                                    # 一樣的事已經記得
+                return None
             ts = now_iso()
             for f in cur:
-                f.valid_to = ts                                # 舊值在現在這一刻結束（雙時間戳：歷史保留）
-            if key.startswith("討厭:") or key.startswith("喜歡:"):      # 喜歡和討厭同一樣東西互斥
+                f.valid_to = ts
+            if key.startswith("討厭:") or key.startswith("喜歡:"):
                 other = ("喜歡:" if key.startswith("討厭:") else "討厭:") + value
                 for f in self.facts:
                     if f.key == other and f.current:
@@ -158,7 +144,7 @@ class MemoryDB:
             return None
         with self.lock:
             g = _grams(text)
-            for n in self.notes:                               # 幾乎一樣的筆記不重複記
+            for n in self.notes:
                 h = _grams(n.text)
                 if g and h and len(g & h) / len(g | h) > 0.8:
                     return None
@@ -191,7 +177,6 @@ class MemoryDB:
         self.log("clear")
 
     def learn(self, user_text: str) -> Dict[str, list]:
-        """影子工作：從使用者的一句話抽取並寫入。回傳實際寫入的項目。"""
         got = extract(user_text)
         added = {"facts": [], "notes": []}
         for k, v, text in got["facts"]:
@@ -204,22 +189,16 @@ class MemoryDB:
                 added["notes"].append(asdict(n))
         return added
 
-    # ---- 讀取（視圖）
     def current_facts(self) -> List[Fact]:
         return [f for f in self.facts if f.current]
 
-    def search(self, query: str, k: int = 3, min_score: float = 0.12, touch: bool = True) -> List[Note]:
-        q = _grams(query)
-        if not q or not self.notes:
+    def search(self, query: str, k: int = 3, min_score: float = 0.12, touch: bool = True, context: str = "") -> List[Note]:
+        if not self.notes:
             return []
-        scored = []
-        for n in self.notes:
-            g = _grams(n.text + " " + n.tags)
-            s = len(q & g) / max(1, len(q))
-            if s >= min_score:
-                scored.append((s, n.last_used or n.time, n))
-        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        out = [n for _, _, n in scored[:k]]
+        from .retrieval import Doc, Index
+        notes = list(self.notes)
+        index = Index([Doc(n.id, n.text, n.tags, n.time[:10]) for n in notes])
+        out = [notes[h.index] for h in index.search(query, k, context=context, min_score=min_score)]
         if out and touch:
             ts = now_iso()
             with self.lock:
@@ -228,8 +207,17 @@ class MemoryDB:
                 self._save()
         return out
 
+    def touch(self, ids: Sequence[str]) -> None:
+        want = set(ids)
+        ts = now_iso()
+        with self.lock:
+            hit = [n for n in self.notes if n.id in want]
+            for n in hit:
+                n.last_used, n.uses = ts, n.uses + 1
+            if hit:
+                self._save()
+
     def context_items(self, query: str, k: int = 3) -> List[Dict[str, str]]:
-        """給模型的記憶（memory 訊息的格式 {id, source, time, text}）：現在有效的檔案卡＋和這句話相關的筆記。"""
         items = [{"id": f.id, "source": f.source, "time": f.valid_from[:10], "text": f.text} for f in self.current_facts()]
         items += [{"id": n.id, "source": n.source, "time": n.time[:10], "text": n.text} for n in self.search(query, k)]
         return items

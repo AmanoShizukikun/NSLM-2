@@ -1,9 +1,3 @@
-"""保證指定字元（教育部常用 4,808 字、日文常用漢字）都是單一 token。
-
-做法：移除 BPE 合併清單尾端（頻率最低）的 N 個合併與其產生的 token，換成讓每個缺字完整合併的規則；
-既有 token 的 ID 不變（尾端合併正好對應最大的 ID），總詞表不超過原本大小。
-"""
-
 from __future__ import annotations
 
 import copy

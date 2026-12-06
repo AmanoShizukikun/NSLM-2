@@ -1,0 +1,701 @@
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d..951bfc0 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+     add_subdirectory(passkey)
+     add_subdirectory(retrieval)
+     add_subdirectory(simple)
++    add_subdirectory(nslm-logits)
+     add_subdirectory(simple-chat)
+     add_subdirectory(speculative)
+     add_subdirectory(speculative-simple)
+diff --git a/examples/nslm-logits/CMakeLists.txt b/examples/nslm-logits/CMakeLists.txt
+new file mode 100644
+index 0000000..abb8ecc
+--- /dev/null
++++ b/examples/nslm-logits/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET llama-nslm-logits)
++add_executable(${TARGET} nslm-logits.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/examples/nslm-logits/nslm-logits.cpp b/examples/nslm-logits/nslm-logits.cpp
+new file mode 100644
+index 0000000..482ec38
+--- /dev/null
++++ b/examples/nslm-logits/nslm-logits.cpp
+@@ -0,0 +1,147 @@
++#include "ggml-backend.h"
++#include "llama.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++struct options {
++    std::string model;
++    std::string tokens;
++    std::string out;
++    std::string device = "none";
++    int32_t     prefill = -1;
++    bool        kv_f32 = false;
++};
++
++static int usage(const char * argv0) {
++    fprintf(stderr, "usage: %s model.gguf tokens.txt logits.bin [device|none] [prefill_tokens] [f32kv]\n", argv0);
++    return 2;
++}
++
++static bool feed(llama_context * ctx, llama_batch_ext * batch, const std::vector<llama_token> & ids, int32_t from, int32_t n) {
++    llama_batch_ext_clear(batch);
++    for (int32_t i = 0; i < n; ++i) {
++        const int32_t idx = llama_batch_ext_add_token(batch, 0, ids[from + i]);
++        if (idx < 0) {
++            return false;
++        }
++        const llama_pos pos = from + i;
++        llama_batch_ext_set_pos(batch, idx, &pos);
++        llama_batch_ext_set_output_logits(batch, idx, true);
++    }
++    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 4) {
++        return usage(argv[0]);
++    }
++    options opt;
++    opt.model  = argv[1];
++    opt.tokens = argv[2];
++    opt.out    = argv[3];
++    if (argc > 4) opt.device  = argv[4];
++    if (argc > 5) opt.prefill = std::atoi(argv[5]);
++    if (argc > 6) opt.kv_f32  = std::strcmp(argv[6], "f32kv") == 0;
++
++    std::vector<llama_token> ids;
++    {
++        std::ifstream in(opt.tokens);
++        long long v;
++        while (in >> v) {
++            ids.push_back((llama_token) v);
++        }
++    }
++    const int32_t n = (int32_t) ids.size();
++    if (n == 0) {
++        fprintf(stderr, "no tokens in %s\n", opt.tokens.c_str());
++        return 1;
++    }
++    const int32_t prefill = opt.prefill < 0 || opt.prefill > n ? n : opt.prefill;
++
++    ggml_backend_load_all();
++    llama_backend_init();
++
++    std::vector<ggml_backend_dev_t> devs;
++    llama_model_params mp = llama_model_default_params();
++    if (opt.device == "none") {
++        mp.n_gpu_layers = 0;
++        devs.push_back(nullptr);
++        mp.devices = devs.data();
++    } else {
++        ggml_backend_dev_t dev = ggml_backend_dev_by_name(opt.device.c_str());
++        if (dev == nullptr) {
++            fprintf(stderr, "unknown device %s; available:\n", opt.device.c_str());
++            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++                ggml_backend_dev_t d = ggml_backend_dev_get(i);
++                fprintf(stderr, "  %s (%s)\n", ggml_backend_dev_name(d), ggml_backend_dev_description(d));
++            }
++            return 1;
++        }
++        devs.push_back(dev);
++        devs.push_back(nullptr);
++        mp.devices = devs.data();
++        mp.n_gpu_layers = 999;
++    }
++
++    llama_model * model = llama_model_load_from_file(opt.model.c_str(), mp);
++    if (model == nullptr) {
++        fprintf(stderr, "failed to load %s\n", opt.model.c_str());
++        return 1;
++    }
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx    = (uint32_t) ((n + 255) / 256 * 256);
++    cp.n_batch  = (uint32_t) prefill;
++    cp.n_ubatch = (uint32_t) prefill;
++    cp.no_perf  = false;
++    if (opt.kv_f32) {
++        cp.type_k = GGML_TYPE_F32;
++        cp.type_v = GGML_TYPE_F32;
++    }
++    llama_context * ctx = llama_init_from_model(model, cp);
++    if (ctx == nullptr) {
++        fprintf(stderr, "failed to create context\n");
++        return 1;
++    }
++    llama_batch_ext * batch = llama_batch_ext_init(ctx);
++
++    std::vector<float> logits((size_t) n * n_vocab);
++    const auto t0 = std::chrono::steady_clock::now();
++    if (!feed(ctx, batch, ids, 0, prefill)) {
++        fprintf(stderr, "prefill failed\n");
++        return 1;
++    }
++    for (int32_t i = 0; i < prefill; ++i) {
++        std::memcpy(&logits[(size_t) i * n_vocab], llama_get_logits_ith(ctx, i), sizeof(float) * n_vocab);
++    }
++    const auto t1 = std::chrono::steady_clock::now();
++    for (int32_t p = prefill; p < n; ++p) {
++        if (!feed(ctx, batch, ids, p, 1)) {
++            fprintf(stderr, "decode failed at %d\n", p);
++            return 1;
++        }
++        std::memcpy(&logits[(size_t) p * n_vocab], llama_get_logits_ith(ctx, 0), sizeof(float) * n_vocab);
++    }
++    const auto t2 = std::chrono::steady_clock::now();
++
++    std::ofstream out(opt.out, std::ios::binary);
++    out.write(reinterpret_cast<const char *>(logits.data()), (std::streamsize) (logits.size() * sizeof(float)));
++
++    const double pre_s = std::chrono::duration<double>(t1 - t0).count();
++    const double dec_s = std::chrono::duration<double>(t2 - t1).count();
++    fprintf(stderr, "nslm-logits: device=%s tokens=%d prefill=%d (%.1f tok/s) decode=%d (%.1f tok/s)\n",
++            opt.device.c_str(), n, prefill, prefill / pre_s, n - prefill, dec_s > 0 ? (n - prefill) / dec_s : 0.0);
++
++    llama_batch_ext_free(batch);
++    llama_free(ctx);
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e..8ba680c 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -192,6 +192,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_INKLING2,         "inkling2"         },
+     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
+     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
++    { LLM_ARCH_NSLM,             "nslm"             },
+     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
+ };
+ 
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99..9b7e644 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -196,6 +196,7 @@ enum llm_arch {
+     LLM_ARCH_INKLING2,
+     LLM_ARCH_INKLING2_LOOP,
+     LLM_ARCH_DOMYN_EDGE,
++    LLM_ARCH_NSLM,
+     LLM_ARCH_UNKNOWN,
+ };
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..c4e9fb0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -411,6 +411,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_kolibri1(params);
+         case LLM_ARCH_DOMYN_EDGE:
+             return new llama_model_domyn_edge(params);
++        case LLM_ARCH_NSLM:
++            return new llama_model_nslm(params);
+         default:
+             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
+     }
+@@ -3964,6 +3966,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_BEAM:
+         case LLM_ARCH_KOLIBRI1:
+         case LLM_ARCH_DOMYN_EDGE:
++        case LLM_ARCH_NSLM:
+             return LLAMA_ROPE_TYPE_NEOX;
+ 
+         case LLM_ARCH_DFLASH:
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..698a48b 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3650,3 +3650,17 @@ struct llama_model_domyn_edge : public llama_model_base {
+ 
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
++
++struct llama_model_nslm : public llama_model_base {
++    llama_model_nslm(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
++
++    template <bool iswa>
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
+diff --git a/src/models/nslm.cpp b/src/models/nslm.cpp
+new file mode 100644
+index 0000000..5dd8668
+--- /dev/null
++++ b/src/models/nslm.cpp
+@@ -0,0 +1,204 @@
++#include "models.h"
++
++void llama_model_nslm::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++
++    if (hparams.n_embd_head_k() != hparams.n_embd_head_v()) {
++        throw std::runtime_error("nslm: key_length and value_length must be equal");
++    }
++
++    hparams.n_swa = 0;
++    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
++    if (hparams.n_swa > 0) {
++        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
++        load_swa_pattern(ml, 4);
++    }
++
++    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
++    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
++
++    switch (hparams.n_layer()) {
++        case 24: type = hparams.n_embd == 512 ? LLM_TYPE_80M : LLM_TYPE_UNKNOWN; break;
++        default: type = LLM_TYPE_UNKNOWN;
++    }
++}
++
++void llama_model_nslm::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
++    if (output == NULL) {
++        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++    }
++
++    const int64_t n_embd_q = n_embd_head_k * n_head;
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++
++        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_q},     0);
++        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa}, 0);
++        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa}, 0);
++        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_q, n_embd},     0);
++
++        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
++        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
++
++        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head}, TENSOR_NOT_REQUIRED);
++        if (i > 0) {
++            layer.attn_vres_lambda = create_tensor(tn(LLM_TENSOR_ATTN_VRES_LAMBDA, "weight", i), {1}, TENSOR_NOT_REQUIRED);
++        }
++
++        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd},       0);
++        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
++        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
++    }
++
++    for (int i = 0; i < n_layer; ++i) {
++        const auto & layer = layers[i];
++        if ((layer.attn_q_norm == nullptr) != (layer.attn_k_norm == nullptr)) {
++            throw std::runtime_error(format("nslm: layer %d has only one of attn_q_norm and attn_k_norm", i));
++        }
++        if ((layer.wqkv_gate == nullptr) != (layers[0].wqkv_gate == nullptr)) {
++            throw std::runtime_error(format("nslm: attn_gate must be present in all layers or in none (layers 0 and %d differ)", i));
++        }
++        if (i > 1 && (layer.attn_vres_lambda == nullptr) != (layers[1].attn_vres_lambda == nullptr)) {
++            throw std::runtime_error(format("nslm: attn_vres_lambda must be present in all layers after the first or in none (layers 1 and %d differ)", i));
++        }
++    }
++}
++
++llama_rope_params llama_model_nslm::get_rope_params(const llama_cparams & cparams, int il) const {
++    auto res = llama_model::get_rope_params(cparams, il);
++
++    res.freq_base  = cparams.rope_freq_base;
++    res.freq_scale = cparams.rope_freq_scale;
++
++    return res;
++}
++
++std::unique_ptr<llm_graph_context> llama_model_nslm::build_arch_graph(const llm_graph_params & params) const {
++    if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
++        return std::make_unique<graph<true>>(params);
++    }
++    return std::make_unique<graph<false>>(params);
++}
++
++template <bool iswa>
++llama_model_nslm::graph<iswa>::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    const int64_t n_embd_head = hparams.n_embd_head_v();
++
++    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
++    GGML_ASSERT(n_embd_head == n_rot);
++
++    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
++
++    ggml_tensor * inp_pos = build_inp_pos();
++
++    using inp_attn_type = std::conditional_t<iswa, llm_graph_input_attn_kv_iswa, llm_graph_input_attn_kv>;
++    inp_attn_type * inp_attn = nullptr;
++    if constexpr (iswa) {
++        inp_attn = build_attn_inp_kv_iswa();
++    } else {
++        inp_attn = build_attn_inp_kv();
++    }
++
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
++
++    ggml_tensor * v_first = nullptr;
++    ggml_tensor * cur     = nullptr;
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        res->t_layer_inp[il] = inpL;
++
++        ggml_tensor * inpSA = inpL;
++
++        cur = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        ggml_tensor * attn_in = cur;
++
++        {
++            ggml_tensor * Qcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, attn_in), n_embd_head, n_head,    n_tokens);
++            ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, attn_in), n_embd_head, n_head_kv, n_tokens);
++            ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, attn_in), n_embd_head, n_head_kv, n_tokens);
++
++            if (layer.attn_q_norm) {
++                Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
++                Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
++                cb(Qcur, "Qcur_normed", il);
++                cb(Kcur, "Kcur_normed", il);
++            }
++
++            Qcur = build_rope(Qcur, inp_pos, il);
++            Kcur = build_rope(Kcur, inp_pos, il);
++
++            if (il == 0) {
++                v_first = Vcur;
++            } else if (layer.attn_vres_lambda) {
++                Vcur = ggml_add(ctx0, Vcur, ggml_mul(ctx0, v_first, layer.attn_vres_lambda));
++            }
++
++            cb(Qcur, "Qcur", il);
++            cb(Kcur, "Kcur", il);
++            cb(Vcur, "Vcur", il);
++
++            cur = build_attn(inp_attn, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            cb(cur, "attn_out", il);
++
++            if (layer.wqkv_gate) {
++                ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, attn_in));
++                cb(gate, "attn_gate", il);
++                cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
++                cur = ggml_mul(ctx0, cur, ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens));
++                cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
++                cb(cur, "attn_gated", il);
++            }
++
++            cur = build_lora_mm(layer.wo, cur);
++        }
++
++        if (il == n_layer - 1 && inp_out_ids) {
++            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
++            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++        }
++
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
++        cb(ffn_inp, "ffn_inp", il);
++
++        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        cur = build_ffn(cur,
++                layer.ffn_up,   NULL,
++                layer.ffn_gate, NULL,
++                layer.ffn_down, NULL,
++                NULL,
++                LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(cur, "ffn_out", il);
++
++        cur = ggml_add(ctx0, cur, ffn_inp);
++        cur = build_cvec(cur, il);
++        cb(cur, "l_out", il);
++
++        inpL = cur;
++    }
++
++    cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    cur = build_lora_mm(model.output, cur);
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++}
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df..52b7740 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+         add_subdirectory(server)
+     endif()
+     add_subdirectory(tokenize)
++    add_subdirectory(nslm-shim)
+     add_subdirectory(tts)
+     add_subdirectory(mtmd)
+     if (GGML_RPC)
+diff --git a/tools/nslm-shim/CMakeLists.txt b/tools/nslm-shim/CMakeLists.txt
+new file mode 100644
+index 0000000..2a54795
+--- /dev/null
++++ b/tools/nslm-shim/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET nslm-llama)
++add_library(${TARGET} SHARED nslm-shim.cpp)
++target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++install(TARGETS ${TARGET} LIBRARY RUNTIME)
+diff --git a/tools/nslm-shim/nslm-shim.cpp b/tools/nslm-shim/nslm-shim.cpp
+new file mode 100644
+index 0000000..27209b3
+--- /dev/null
++++ b/tools/nslm-shim/nslm-shim.cpp
+@@ -0,0 +1,219 @@
++#include "ggml-backend.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#if defined(_WIN32)
++#    define NSLM_API extern "C" __declspec(dllexport)
++#else
++#    define NSLM_API extern "C" __attribute__((visibility("default")))
++#endif
++
++namespace {
++
++constexpr int32_t ABI_VERSION = 1;
++
++std::mutex  g_log_mutex;
++std::string g_last_error;
++bool        g_ready = false;
++
++void on_log(ggml_log_level level, const char * text, void *) {
++    if (level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
++        std::lock_guard<std::mutex> lock(g_log_mutex);
++        g_last_error = text;
++        while (!g_last_error.empty() && (g_last_error.back() == '\n' || g_last_error.back() == '\r')) {
++            g_last_error.pop_back();
++        }
++    }
++}
++
++void copy_text(const std::string & text, char * out, int32_t cap) {
++    if (out == nullptr || cap <= 0) {
++        return;
++    }
++    const size_t n = std::min<size_t>(text.size(), (size_t) cap - 1);
++    std::memcpy(out, text.data(), n);
++    out[n] = '\0';
++}
++
++std::string take_error(const char * fallback) {
++    std::lock_guard<std::mutex> lock(g_log_mutex);
++    std::string msg = g_last_error.empty() ? fallback : g_last_error;
++    g_last_error.clear();
++    return msg;
++}
++
++struct session {
++    llama_model *           model = nullptr;
++    llama_context *         ctx   = nullptr;
++    llama_batch_ext *       batch = nullptr;
++    int32_t                 n_vocab = 0;
++    int32_t                 n_batch = 0;
++};
++
++}
++
++NSLM_API int32_t nslm_abi_version(void) {
++    return ABI_VERSION;
++}
++
++NSLM_API int32_t nslm_init(const char * backend_dir) {
++    if (!g_ready) {
++        llama_log_set(on_log, nullptr);
++        if (backend_dir != nullptr && backend_dir[0] != '\0') {
++            ggml_backend_load_all_from_path(backend_dir);
++        } else {
++            ggml_backend_load_all();
++        }
++        llama_backend_init();
++        g_ready = true;
++    }
++    return (int32_t) ggml_backend_dev_count();
++}
++
++NSLM_API int32_t nslm_device_info(int32_t index, char * name, int32_t name_cap, char * description, int32_t description_cap,
++                                  int32_t * kind, uint64_t * memory_total, uint64_t * memory_free) {
++    if (index < 0 || (size_t) index >= ggml_backend_dev_count()) {
++        return -1;
++    }
++    ggml_backend_dev_t dev = ggml_backend_dev_get((size_t) index);
++    copy_text(ggml_backend_dev_name(dev), name, name_cap);
++    copy_text(ggml_backend_dev_description(dev), description, description_cap);
++    size_t free_bytes = 0;
++    size_t total_bytes = 0;
++    ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
++    if (kind != nullptr) {
++        *kind = (int32_t) ggml_backend_dev_type(dev);
++    }
++    if (memory_total != nullptr) {
++        *memory_total = total_bytes;
++    }
++    if (memory_free != nullptr) {
++        *memory_free = free_bytes;
++    }
++    return 0;
++}
++
++NSLM_API void * nslm_load(const char * path, const char * device, int32_t n_ctx, int32_t n_threads, int32_t n_batch,
++                          char * error, int32_t error_cap) {
++    std::vector<ggml_backend_dev_t> devices;
++    llama_model_params mp = llama_model_default_params();
++    if (device == nullptr || device[0] == '\0') {
++        mp.n_gpu_layers = 0;
++    } else {
++        ggml_backend_dev_t dev = ggml_backend_dev_by_name(device);
++        if (dev == nullptr) {
++            copy_text(std::string("unknown device ") + device, error, error_cap);
++            return nullptr;
++        }
++        devices.push_back(dev);
++        mp.n_gpu_layers = -1;
++    }
++    devices.push_back(nullptr);
++    mp.devices = devices.data();
++
++    session * s = new session();
++    s->model = llama_model_load_from_file(path, mp);
++    if (s->model == nullptr) {
++        copy_text(take_error("failed to load the model"), error, error_cap);
++        delete s;
++        return nullptr;
++    }
++
++    const int32_t threads = std::max(1, n_threads);
++    s->n_batch = std::max(1, n_batch);
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx           = (uint32_t) std::max(1, n_ctx);
++    cp.n_batch         = (uint32_t) s->n_batch;
++    cp.n_ubatch        = (uint32_t) s->n_batch;
++    cp.n_seq_max       = 1;
++    cp.n_threads       = threads;
++    cp.n_threads_batch = threads;
++    cp.swa_full        = true;
++    cp.no_perf         = true;
++    s->ctx = llama_init_from_model(s->model, cp);
++    if (s->ctx == nullptr) {
++        copy_text(take_error("failed to create the context"), error, error_cap);
++        llama_model_free(s->model);
++        delete s;
++        return nullptr;
++    }
++    s->batch   = llama_batch_ext_init(s->ctx);
++    s->n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(s->model));
++    return s;
++}
++
++NSLM_API int32_t nslm_n_vocab(void * handle) {
++    return handle == nullptr ? 0 : static_cast<session *>(handle)->n_vocab;
++}
++
++NSLM_API int32_t nslm_n_ctx(void * handle) {
++    return handle == nullptr ? 0 : (int32_t) llama_n_ctx(static_cast<session *>(handle)->ctx);
++}
++
++NSLM_API int32_t nslm_eval(void * handle, const int32_t * ids, int32_t n, int32_t pos, float * logits, char * error, int32_t error_cap) {
++    session * s = static_cast<session *>(handle);
++    if (s == nullptr || ids == nullptr || n <= 0) {
++        copy_text("nothing to evaluate", error, error_cap);
++        return -1;
++    }
++    for (int32_t from = 0; from < n; from += s->n_batch) {
++        const int32_t count = std::min(s->n_batch, n - from);
++        llama_batch_ext_clear(s->batch);
++        for (int32_t i = 0; i < count; ++i) {
++            const int32_t idx = llama_batch_ext_add_token(s->batch, 0, ids[from + i]);
++            if (idx < 0) {
++                copy_text("batch is full", error, error_cap);
++                return -2;
++            }
++            const llama_pos p = pos + from + i;
++            llama_batch_ext_set_pos(s->batch, idx, &p);
++            if (from + i == n - 1) {
++                llama_batch_ext_set_output_logits(s->batch, idx, true);
++            }
++        }
++        const int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
++        if (rc != 0) {
++            copy_text(take_error("decode failed"), error, error_cap);
++            return rc;
++        }
++    }
++    const float * out = llama_get_logits_ith(s->ctx, -1);
++    if (out == nullptr) {
++        copy_text("no logits", error, error_cap);
++        return -3;
++    }
++    std::memcpy(logits, out, sizeof(float) * (size_t) s->n_vocab);
++    return 0;
++}
++
++NSLM_API int32_t nslm_truncate(void * handle, int32_t pos) {
++    session * s = static_cast<session *>(handle);
++    if (s == nullptr) {
++        return -1;
++    }
++    return llama_memory_seq_rm(llama_get_memory(s->ctx), 0, pos, -1) ? 0 : -1;
++}
++
++NSLM_API void nslm_reset(void * handle) {
++    session * s = static_cast<session *>(handle);
++    if (s != nullptr) {
++        llama_memory_clear(llama_get_memory(s->ctx), true);
++    }
++}
++
++NSLM_API void nslm_free(void * handle) {
++    session * s = static_cast<session *>(handle);
++    if (s == nullptr) {
++        return;
++    }
++    llama_batch_ext_free(s->batch);
++    llama_free(s->ctx);
++    llama_model_free(s->model);
++    delete s;
++}

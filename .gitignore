@@ -22,6 +22,7 @@ wandb/
 
 # WebUI 的個人資料：記憶庫、自己的角色卡、遠端伺服器清單
 webui/memory/
+webui/kb/
 webui/cache/
 webui/remotes.json
 webui/cards/*
@@ -32,3 +33,4 @@ apps/nslm-app/node_modules/
 apps/nslm-app/target/
 apps/nslm-app/ui/
 apps/nslm-app/src-tauri/gen/schemas/
+webui/llama/

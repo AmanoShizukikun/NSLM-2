@@ -1,32 +1,19 @@
-"""位元組層級的文法引擎：把呼叫 DSL 編成有限狀態自動機，再對整個詞表算出「這個狀態允許哪些 token」。
-
-為什麼在位元組層級做：tokenizer 是 byte-level BPE，一個 token 可能是半個中文字，也可能橫跨好幾個文法符號
-（例如 `(target=`）。自動機吃位元組，token 只是「一次走好幾步」，所以不管 BPE 怎麼切，結果都合法。
-
-兩種狀態：
-- 明確狀態 ("d", s)：轉移寫在表裡（名稱、鍵、列舉值、數字、標點）。允許的 token 用詞表 trie 走訪求出，結果快取。
-- 自由文字狀態 ("f", 區域, 已用位元組, UTF-8 狀態)：字串內容、bare 值、回覆與思考的文字。
-  允許的 token 用整個詞表的向量運算求出（UTF-8 合法、位元組都在允許集合裡、長度不超過剩餘額度）。
-
-所有自動機都沒有迴圈（每個值都有長度上限），所以任何路徑都會在有限步內走到接受狀態。
-"""
-
 from __future__ import annotations
 
 import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
 from nslm.protocol.calls import BARE_CHARS, ArgSpec, CallSpec, usable_specs
 
-State = Tuple  # ("d", s) 或 ("f", gid, used, u8)
+ExplicitState = Tuple[str, int]
+FreeTextState = Tuple[str, int, int, int]
+State = Union[ExplicitState, FreeTextState]
 
-# ----------------------------------------------------------------------------- UTF-8
-# 狀態：0 字元邊界；1/2/3 還差幾個接續位元組；4 E0 之後；5 ED 之後；6 F0 之後；7 F4 之後；8 不合法
 U8_OK, U8_DEAD = 0, 8
 
 
@@ -63,17 +50,16 @@ def _utf8_table() -> np.ndarray:
 
 
 U8 = _utf8_table()
-U8_FILL = {1: 0x80, 2: 0x80, 3: 0x80, 4: 0xA0, 5: 0x80, 6: 0x90, 7: 0x80}   # 補完一個字元時用的接續位元組
-U8_PEND = (0, 1, 2, 3, 2, 2, 3, 3, 0)                                        # 各狀態還差幾個位元組才到字元邊界
+U8_FILL = {1: 0x80, 2: 0x80, 3: 0x80, 4: 0xA0, 5: 0x80, 6: 0x90, 7: 0x80}
+U8_PEND = (0, 1, 2, 3, 2, 2, 3, 3, 0)
 _U8_PEND_ARR = np.array(U8_PEND, dtype=np.int32)
-CONTROL_BYTES: FrozenSet[int] = frozenset(list(range(0x00, 0x09)) + list(range(0x0B, 0x20)) + [0x7F])  # \t \n 以外的控制字元
+CONTROL_BYTES: FrozenSet[int] = frozenset(list(range(0x00, 0x09)) + list(range(0x0B, 0x20)) + [0x7F])
 TEXT_BYTES: FrozenSet[int] = frozenset(range(256)) - CONTROL_BYTES - frozenset([0x0D])
 STR_BYTES: FrozenSet[int] = frozenset(range(256)) - CONTROL_BYTES - frozenset([0x09, 0x0A, 0x0D, 0x22])
 BARE_BYTES: FrozenSet[int] = frozenset(BARE_CHARS.encode("ascii"))
 
 
 def _bytes_to_unicode() -> Dict[int, str]:
-    """GPT-2／HF ByteLevel 的位元組 ↔ 可見字元對照（tokenizer.json 的詞表字串就是用它寫的）。"""
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
     n = 0
@@ -85,10 +71,7 @@ def _bytes_to_unicode() -> Dict[int, str]:
     return {b: chr(c) for b, c in zip(bs, cs)}
 
 
-# ----------------------------------------------------------------------------- 詞表
 class VocabTables:
-    """token id → 位元組，以及受限解碼需要的查表。控制 token（ID 0–63 等 added token）沒有位元組。"""
-
     def __init__(self, token_bytes: Sequence[Optional[bytes]]):
         self.token_bytes: List[Optional[bytes]] = list(token_bytes)
         self.V = len(self.token_bytes)
@@ -100,9 +83,8 @@ class VocabTables:
             if b:
                 mat[i, :len(b)] = np.frombuffer(b, dtype=np.uint8)
         self._mat = mat
-        # 從每個 UTF-8 狀態出發，吃完這個 token 之後的狀態（8＝不合法）
         st = np.repeat(np.arange(8, dtype=np.int8)[:, None], self.V, axis=1)
-        ext = np.vstack([U8[:8], np.full((1, 256), U8_DEAD, dtype=np.int8)])       # 第 8 列：不合法是吸收狀態
+        ext = np.vstack([U8[:8], np.full((1, 256), U8_DEAD, dtype=np.int8)])
         for j in range(self.lmax):
             live = self.nbytes > j
             nxt = ext[st[:, live].astype(np.int64), mat[live, j].astype(np.int64)[None, :]]
@@ -111,7 +93,7 @@ class VocabTables:
         self.utf8_next = st
         self._flags: Dict[FrozenSet[int], np.ndarray] = {}
         self._trie: Optional[Tuple[List[Dict[int, int]], List[int]]] = None
-        self.byte_token = np.full(256, -1, dtype=np.int64)       # 單一位元組的 token（BBPE 的基本字母表一定有）
+        self.byte_token = np.full(256, -1, dtype=np.int64)
         for i, b in enumerate(self.token_bytes):
             if b and len(b) == 1:
                 self.byte_token[b[0]] = i
@@ -134,7 +116,7 @@ class VocabTables:
             try:
                 out[i] = bytes(u2b[c] for c in s)
             except KeyError:
-                out[i] = None      # 不是 byte-level 的字串（不該出現）：當成不可用
+                out[i] = None
         return cls(out)
 
     @classmethod
@@ -148,7 +130,6 @@ class VocabTables:
         return h.hexdigest()[:16]
 
     def flags(self, allowed: FrozenSet[int]) -> np.ndarray:
-        """每個 token 的位元組是否全部落在 allowed 裡。"""
         f = self._flags.get(allowed)
         if f is None:
             table = np.zeros(256, dtype=bool)
@@ -181,28 +162,26 @@ class VocabTables:
         return self._trie
 
     def encode_bytes(self, data: bytes) -> List[int]:
-        """把位元組逐一轉成單位元組 token（強制收尾時用：一定存在、一定合法）。"""
         ids = [int(self.byte_token[b]) for b in data]
         if any(i < 0 for i in ids):
             raise ValueError("詞表缺少單位元組 token")
         return ids
 
 
-# ----------------------------------------------------------------------------- 自動機
 @dataclass
 class FreeGroup:
     allowed: FrozenSet[int]
     min_bytes: int
     max_bytes: int
-    exits: Dict[int, int]            # 結束位元組 → 吃掉它之後的明確狀態
-    filler: int = ord("0")          # 還沒達到 min_bytes 就得收尾時補的位元組
+    exits: Dict[int, int]
+    filler: int = ord("0")
 
 
 @dataclass
 class Dfa:
     trans: List[Dict[int, int]] = field(default_factory=list)
     accept: List[bool] = field(default_factory=list)
-    free_of: Dict[int, int] = field(default_factory=dict)       # 明確狀態 → 它其實是哪個自由文字區域的入口
+    free_of: Dict[int, int] = field(default_factory=dict)
     groups: List[FreeGroup] = field(default_factory=list)
     start: int = 0
 
@@ -212,7 +191,6 @@ class Dfa:
         return len(self.trans) - 1
 
     def lit(self, s: int, data: bytes) -> int:
-        """從 s 沿著 data 走（共用已經存在的邊，所以多個字面值會自動合成 trie），回傳終點。"""
         for b in data:
             t = self.trans[s].get(b)
             if t is None:
@@ -235,7 +213,6 @@ class Dfa:
         self.groups.append(group)
         self.free_of[s] = len(self.groups) - 1
 
-    # ---------- 狀態轉移 ----------
     def norm(self, s: int) -> State:
         g = self.free_of.get(s)
         return ("f", g, 0, 0) if g is not None else ("d", s)
@@ -253,7 +230,7 @@ class Dfa:
             return self.norm(grp.exits[b])
         if b in grp.allowed:
             n = int(U8[u8, b])
-            if n != U8_DEAD and used + 1 + U8_PEND[n] <= grp.max_bytes:     # 字元要能在額度內寫完，不留半個字
+            if n != U8_DEAD and used + 1 + U8_PEND[n] <= grp.max_bytes:
                 return ("f", g, used + 1, n)
         return None
 
@@ -267,9 +244,7 @@ class Dfa:
     def accepting(self, st: State) -> bool:
         return st[0] == "d" and self.accept[st[1]]
 
-    # ---------- 收尾：最短的合法結尾 ----------
     def completion(self, st: State, _memo: Optional[Dict] = None) -> bytes:
-        """從 st 走到接受狀態最短的位元組串（強制收尾時逐位元組送出）。自動機沒有迴圈，所以遞迴一定結束。"""
         memo = _memo if _memo is not None else self.__dict__.setdefault("_completion_memo", {})
         if st[0] == "d":
             s = st[1]
@@ -290,7 +265,7 @@ class Dfa:
         _, g, used, u8 = st
         grp = self.groups[g]
         head = b""
-        while u8 != 0:                               # 先把半個字元補完
+        while u8 != 0:
             fill = U8_FILL[u8]
             head += bytes([fill])
             u8 = int(U8[u8, fill])
@@ -307,7 +282,6 @@ class Dfa:
 
 
 class Allowed:
-    """某個狀態允許的 token 集合：少量時存 ID 陣列，大量時存布林遮罩。"""
     __slots__ = ("ids", "mask")
 
     def __init__(self, ids: Optional[np.ndarray] = None, mask: Optional[np.ndarray] = None):
@@ -326,14 +300,11 @@ class Allowed:
 
 
 class Matcher:
-    """一個自動機配上詞表：算出每個狀態允許的 token（有快取），以及吃掉 token 之後的狀態。"""
-
     def __init__(self, dfa: Dfa, vocab: VocabTables):
         self.dfa, self.vocab = dfa, vocab
         self._cache: Dict[Tuple, np.ndarray] = {}
 
     def _walk(self, st: State, node: int, out: List[int]) -> None:
-        """從 trie 的 node 與自動機狀態 st 出發，收集所有「整個 token 都走得通」的 token。"""
         children, term = self.vocab.trie
         stack = [(node, st)]
         step = self.dfa.step
@@ -349,7 +320,6 @@ class Matcher:
                     stack.append((c, s2))
 
     def allowed(self, st: State) -> np.ndarray:
-        """回傳布林遮罩 [V]。"""
         V = self.vocab.V
         if st[0] == "d":
             key = st
@@ -370,7 +340,7 @@ class Matcher:
         m = self._cache.get(key)
         if m is None:
             nxt = self.vocab.utf8_next[u8]
-            need = self.vocab.nbytes + _U8_PEND_ARR[nxt]                  # 這個 token 加上把字寫完還要的位元組
+            need = self.vocab.nbytes + _U8_PEND_ARR[nxt]
             m = (nxt != U8_DEAD) & self.vocab.flags(grp.allowed) & (need <= remaining)
             if can_exit:
                 children, term = self.vocab.trie
@@ -396,18 +366,15 @@ class Matcher:
 
     @property
     def max_completion(self) -> int:
-        """從任何狀態走到接受狀態，最短結尾的位元組數上限（＝強制收尾最多要幾個 token）。"""
         v = self.__dict__.get("_max_completion")
         if v is None:
             d = self.dfa
-            v = max(len(d.completion(d.norm(s))) for s in range(len(d.trans))) + 3   # +3：自由文字裡補完半個字
+            v = max(len(d.completion(d.norm(s))) for s in range(len(d.trans))) + 3
             self.__dict__["_max_completion"] = v
         return v
 
 
-# ----------------------------------------------------------------------------- 呼叫 DSL → 自動機
 def _value(d: Dfa, entry: int, a: ArgSpec, follow: Dict[int, int]) -> None:
-    """在 entry（剛吃完 "key="）接上一個值的自動機；值結束後依 follow（"," 或 ")"）走到下一個狀態。"""
     if a.kind in ("enum", "id", "bool"):
         choices = ("true", "false") if a.kind == "bool" else a.choices
         for c in choices:
@@ -452,8 +419,86 @@ def _value(d: Dfa, entry: int, a: ArgSpec, follow: Dict[int, int]) -> None:
         raise ValueError(a.kind)
 
 
-def build_call_dfa(specs: Sequence[CallSpec], allow_none: bool = False) -> Dfa:
-    """多個呼叫規格 → 一個自動機。allow_none：允許字面值 none（意圖動作的「這一輪不做動作」）。"""
+JSON_STR_BYTES: FrozenSet[int] = STR_BYTES - frozenset([0x5C])
+
+
+def _json_value(d: Dfa, entry: int, a: ArgSpec, follow: Dict[int, int]) -> None:
+    if a.kind in ("int", "float", "bool"):
+        _value(d, entry, a, follow)
+        return
+    q = d.new()
+    d.edge(entry, 0x22, q)
+    if a.kind == "datetime":
+        s = q
+        for ch in "0000-00-00 00:00":
+            t = d.new()
+            for b in (b"0123456789" if ch == "0" else ch.encode("ascii")):
+                d.edge(s, b, t)
+            s = t
+        end = d.new()
+        d.edge(s, 0x22, end)
+        for b, t in follow.items():
+            d.edge(end, b, t)
+        return
+    if a.kind in ("enum", "id"):
+        for c in a.choices:
+            end = d.lit(q, c.encode("utf-8") + b'"')
+            for b, t in follow.items():
+                d.edge(end, b, t)
+        return
+    close = d.new()
+    for b, t in follow.items():
+        d.edge(close, b, t)
+    if a.kind == "bare":
+        d.free(q, FreeGroup(BARE_BYTES, 1, a.max_len, {0x22: close}, filler=ord("0")))
+    elif a.kind == "str":
+        d.free(q, FreeGroup(JSON_STR_BYTES, 0, a.max_len, {0x22: close}))
+    else:
+        raise ValueError(a.kind)
+
+
+def _build_json_dfa(specs: Sequence[CallSpec]) -> Dfa:
+    specs = usable_specs(specs)
+    d = Dfa()
+    d.start = d.new()
+    acc = d.new(accept=True)
+    close1 = d.new()
+    d.edge(close1, ord("}"), acc)
+    for spec in specs:
+        args = list(spec.args)
+        n = len(args)
+        n_req = sum(1 for a in args if a.required)
+        after_comma: Dict[int, int] = {}
+
+        def slot(j: int, s: int) -> None:
+            cands = [j] if j < n_req else list(range(j, n))
+            for k in cands:
+                entry = d.lit(s, b'"' + args[k].name.encode("ascii") + b'":')
+                follow: Dict[int, int] = {}
+                if k + 1 < n:
+                    if k + 1 not in after_comma:
+                        after_comma[k + 1] = d.new()
+                        slot(k + 1, after_comma[k + 1])
+                    follow[ord(",")] = after_comma[k + 1]
+                if k + 1 >= n_req:
+                    follow[ord("}")] = close1
+                _json_value(d, entry, args[k], follow)
+
+        open_ = d.lit(d.start, b'{"name":"' + spec.name.encode("ascii") + b'","arguments":{')
+        if n_req == 0:
+            d.edge(open_, ord("}"), close1)
+        if n:
+            slot(0, open_)
+    if not d.trans[d.start]:
+        raise ValueError("沒有任何可用的工具")
+    return d
+
+
+def build_call_dfa(specs: Sequence[CallSpec], allow_none: bool = False, json: bool = False) -> Dfa:
+    if json:
+        if allow_none:
+            raise ValueError("JSON 寫法的工具呼叫沒有 none")
+        return _build_json_dfa(specs)
     specs = usable_specs(specs)
     d = Dfa()
     d.start = d.new()
@@ -467,7 +512,6 @@ def build_call_dfa(specs: Sequence[CallSpec], allow_none: bool = False) -> Dfa:
         after_comma: Dict[int, int] = {}
 
         def slot(j: int, s: int) -> None:
-            """s 這個狀態接下來要寫第 j 個（含）以後的某個參數的 key=value。"""
             cands = [j] if j < n_req else list(range(j, n))
             for k in cands:
                 entry = d.lit(s, args[k].name.encode("ascii") + b"=")
@@ -492,7 +536,6 @@ def build_call_dfa(specs: Sequence[CallSpec], allow_none: bool = False) -> Dfa:
 
 
 def check_live(d: Dfa) -> None:
-    """每個可達的狀態都走得到接受狀態（建構錯誤時在這裡失敗，而不是在生成時卡死）。"""
     seen: Set[int] = set()
     stack = [d.start]
     while stack:

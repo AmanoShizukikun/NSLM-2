@@ -1,17 +1,8 @@
-//! NS-LM 應用程式的外殼（Tauri 2）：把 `nslm-core` 接給網頁介面（`ui/host.js` 的 `window.NSLM_HOST`）。
-//!
-//! 指令：
-//! - `store_load`／`store_set`／`store_remove`：本機儲存（對話、設定、角色卡、記憶、伺服器網址與 API key）
-//! - `normalize_server`：使用者填的伺服器網址 → 正規化（不能用就回原因）
-//! - `api_get`：`/health`、`/props`、`/v1/models`
-//! - `chat_start`／`chat_cancel`：`/v1/chat/completions` 串流，事件走 Channel
-//! - `save_export`：匯出檔寫到下載資料夾
-//! - `app_info`：版本、平台、資料夾
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::{select, Either};
@@ -22,21 +13,21 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::oneshot;
 
+mod device;
+#[cfg(all(debug_assertions, any(target_os = "android", test)))]
+mod fake_turn;
 mod local;
 
-/// 使用者按停止時 `chat_start` 回的錯誤字串（`host.js` 認這個字串，轉成 AbortError）
 pub(crate) const ABORTED: &str = "__aborted__";
 
 struct AppState {
     client: Client,
-    /// 寫入一個一個來（介面那邊同一個鍵也照順序送）
     store: Mutex<Store>,
-    /// 進行中的串流：id → 取消用的 sender
     chats: Mutex<HashMap<String, oneshot::Sender<()>>>,
-    /// 在這台裝置上推理（模型、對話快取）
     local: Arc<local::LocalState>,
-    /// ONNX Runtime 的動態函式庫
     ort_dylib: PathBuf,
+    downloader: nslm_core::models::Downloader,
+    downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 #[derive(Serialize)]
@@ -86,8 +77,6 @@ struct ChatDone {
     finish_reason: Option<String>,
 }
 
-/// 串流一則回覆。事件（和伺服器送的 JSON 同樣形狀）一個一個從 `on_event` 送出去；不管成功、失敗、被取消，
-/// 最後一定再送一個 `{"__end": true}`，介面收到它才知道前面的事件都到齊了（指令的回傳和 Channel 的訊息不保證誰先到）。
 #[tauri::command]
 async fn chat_start(
     state: State<'_, AppState>,
@@ -110,7 +99,6 @@ async fn run_chat(state: &AppState, id: &str, server: &str, key: Option<&str>, b
     let stream = std::pin::pin!(state.client.chat_stream(&server, key, body, |chunk| {
         let _ = on_event.send(chunk);
     }));
-    // 取消：sender 送出訊號（或被丟掉）→ 丟掉串流的 future → 連線關閉，伺服器停止生成
     match select(stream, cancel_rx).await {
         Either::Left((r, _)) => r
             .map(|s| ChatDone { chunks: s.chunks, done: s.done, finish_reason: s.finish_reason })
@@ -124,29 +112,189 @@ fn chat_cancel(state: State<'_, AppState>, id: String) {
     if let Some(tx) = state.chats.lock().unwrap().remove(&id) {
         let _ = tx.send(());
     }
-    state.local.cancel(&id); // 在這台裝置上生成的那一種
+    state.local.cancel(&id);
 }
 
-/// 這台裝置上的 `/health`、`/v1/models`、`/props`（和伺服器回的欄位相同）
 #[tauri::command(async)]
 fn local_get(state: State<'_, AppState>, path: String) -> ApiResponse {
     let (status, body) = state.local.get(&path);
     ApiResponse { status, body }
 }
 
-/// 在這台裝置上串流一則回覆。事件的形狀和 `chat_start`（連伺服器）相同，最後同樣送一個 `{"__end": true}`。
-/// 每一則回覆都經過推論端防護（`nslm_core::local::LocalChat::complete`）。
 #[tauri::command]
-async fn local_chat_start(state: State<'_, AppState>, id: String, body: Value, on_event: Channel<Value>) -> Result<Value, String> {
+fn local_perf(state: State<'_, AppState>, set: Option<local::Perf>) -> Value {
+    state.local.perf(set)
+}
+
+#[tauri::command]
+fn local_precision(state: State<'_, AppState>, set: Option<String>) -> Result<Value, String> {
+    state.local.precision(set.as_deref())
+}
+
+#[tauri::command]
+async fn local_device(state: State<'_, AppState>, set: Option<String>) -> Result<Value, String> {
+    let local = state.local.clone();
+    tauri::async_runtime::spawn_blocking(move || local.device(set.as_deref())).await.map_err(|e| e.to_string()).and_then(|r| r)
+}
+
+#[tauri::command]
+async fn local_preload(state: State<'_, AppState>, model: String, n_ctx: Option<usize>) -> Result<(), String> {
+    let (local, dylib) = (state.local.clone(), state.ort_dylib.clone());
+    tauri::async_runtime::spawn_blocking(move || local.preload(&model, &dylib, n_ctx)).await.map_err(|e| e.to_string()).and_then(|r| r)
+}
+
+#[tauri::command]
+async fn local_chat_start(
+    state: State<'_, AppState>,
+    id: String,
+    body: Value,
+    remote: Option<local::Remote>,
+    on_event: Channel<Value>,
+) -> Result<Value, String> {
     let (local, dylib) = (state.local.clone(), state.ort_dylib.clone());
     let events = on_event.clone();
-    // 生成是長時間的計算：放到背景執行緒，不佔用介面與其他指令
-    let result = tauri::async_runtime::spawn_blocking(move || local.chat(&id, &body, &dylib, &events)).await.map_err(|e| e.to_string()).and_then(|r| r);
+    let result = tauri::async_runtime::spawn_blocking(move || local.chat(&id, &body, &dylib, remote.as_ref(), &events))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
     let _ = on_event.send(json!({ "__end": true }));
     result
 }
 
-/// 匯出檔（對話、角色卡）：寫到下載資料夾，回傳完整路徑給介面顯示。不蓋掉已經有的檔。
+#[tauri::command]
+async fn remote_models(state: State<'_, AppState>, server: String, key: Option<String>) -> Result<ApiResponse, String> {
+    let server = ServerUrl::parse(&server).map_err(|e| e.to_string())?;
+    let mut r = state.client.get_json(&server, key.as_deref(), "/v1/models").await.map_err(|e| e.to_string())?;
+    local::fill_caps(&mut r.body);
+    Ok(ApiResponse { status: r.status, body: r.body })
+}
+
+#[tauri::command]
+fn local_tool_decide(state: State<'_, AppState>, id: String, allow: bool, always: Option<bool>) -> bool {
+    state.local.decide_tool(&id, allow, always)
+}
+
+#[tauri::command]
+fn session_get(state: State<'_, AppState>, id: String) -> Value {
+    state.local.session_get(&id)
+}
+#[tauri::command]
+async fn session_op(state: State<'_, AppState>, id: String, op: String, to: Option<String>) -> Result<Value, String> {
+    let local = state.local.clone();
+    tauri::async_runtime::spawn_blocking(move || local.session_op(&id, &op, to.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn session_delete(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let local = state.local.clone();
+    tauri::async_runtime::spawn_blocking(move || local.session_delete(&id)).await.map_err(|e| e.to_string())?
+}
+
+fn manifest_cache(state: &AppState) -> PathBuf {
+    state.local.models_dir.join(".manifest.json")
+}
+
+fn cached_manifest(state: &AppState) -> Result<nslm_core::models::Manifest, String> {
+    let text = fs::read_to_string(manifest_cache(state)).map_err(|_| "還沒有讀過模型清單：先按「重新讀取清單」".to_string())?;
+    nslm_core::models::Manifest::parse(&text)
+}
+
+#[tauri::command]
+async fn models_manifest(state: State<'_, AppState>, url: String) -> Result<Value, String> {
+    let runnable = |mut manifest: nslm_core::models::Manifest| {
+        if state.local.llama_dir.is_none() {
+            manifest.models.retain(|m| m.format() != Some(nslm_core::models::ModelFormat::Gguf));
+        }
+        manifest
+    };
+    match nslm_core::models::fetch_manifest(&state.downloader, &url).await {
+        Ok((manifest, text)) => {
+            let _ = fs::write(manifest_cache(&state), text);
+            Ok(json!({ "manifest": runnable(manifest), "cached": false }))
+        }
+        Err(e) => match cached_manifest(&state) {
+            Ok(manifest) => Ok(json!({ "manifest": runnable(manifest), "cached": true, "error": e })),
+            Err(_) => Err(e),
+        },
+    }
+}
+
+#[tauri::command(async)]
+fn models_installed(state: State<'_, AppState>) -> Value {
+    state.local.installed()
+}
+
+#[tauri::command]
+async fn models_download(
+    state: State<'_, AppState>,
+    id: String,
+    source: String,
+    sources: std::collections::BTreeMap<String, String>,
+    optional: bool,
+    on_progress: Channel<Value>,
+) -> Result<Value, String> {
+    let manifest = cached_manifest(&state)?;
+    let model = manifest.model(&id).ok_or_else(|| format!("清單裡沒有 {id}"))?;
+    let mut plan = Vec::new();
+    for f in model.wanted(optional) {
+        plan.push((f.clone(), manifest.file_url(&sources, &source, f)?));
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut downloads = state.downloads.lock().unwrap();
+        if downloads.contains_key(&id) {
+            return Err(format!("{id} 正在下載中"));
+        }
+        downloads.insert(id.clone(), cancel.clone());
+    }
+    state.local.unload(&id);
+    let result = nslm_core::models::download_model(&state.downloader, &state.local.models_dir, &id, &plan, &cancel, |p| {
+        let _ = on_progress.send(serde_json::to_value(p).unwrap_or(Value::Null));
+    })
+    .await;
+    state.downloads.lock().unwrap().remove(&id);
+    result.map(|dir| json!({ "id": id, "dir": dir.display().to_string() }))
+}
+
+#[tauri::command]
+fn models_cancel(state: State<'_, AppState>, id: String) {
+    if let Some(flag) = state.downloads.lock().unwrap().get(&id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command(async)]
+fn models_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if state.downloads.lock().unwrap().contains_key(&id) {
+        return Err(format!("{id} 正在下載中，先取消"));
+    }
+    state.local.unload(&id);
+    nslm_core::models::delete_model(&state.local.models_dir, &id)
+}
+
+#[tauri::command(async)]
+fn models_verify(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let manifest = cached_manifest(&state)?;
+    let model = manifest.model(&id).ok_or_else(|| format!("清單裡沒有 {id}，沒辦法校驗"))?;
+    let dir = state.local.models_dir.join(&id);
+    if !dir.is_dir() {
+        return Err(format!("{id} 不在應用程式的模型資料夾裡"));
+    }
+    Ok(Value::Array(nslm_core::models::verify_model(&dir, model).into_iter().map(|(name, ok)| json!({ "name": name, "ok": ok })).collect()))
+}
+
+#[tauri::command(async)]
+fn models_import(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let src = PathBuf::from(path.trim().trim_matches('"'));
+    if !src.is_dir() {
+        return Err(format!("找不到資料夾 {}", src.display()));
+    }
+    let id = nslm_core::models::import_model(&state.local.models_dir, &src)?;
+    state.local.unload(&id);
+    Ok(id)
+}
+
 #[tauri::command(async)]
 fn save_export(app: AppHandle, name: String, content: String) -> Result<String, String> {
     let name = safe_file_name(&name);
@@ -203,7 +351,6 @@ fn write_new(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result
 #[derive(Serialize)]
 struct AppInfo {
     version: String,
-    /// "windows"、"android"、…
     platform: &'static str,
     mobile: bool,
     data_dir: String,
@@ -219,16 +366,68 @@ fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     }
 }
 
-/// 結束應用程式（Android 的返回鍵：沒有東西可以關的時候）
+#[tauri::command]
+fn reminders(op: String, store: Value, args: Value, now: String) -> Result<Value, String> {
+    use nslm_core::reminders as R;
+    let now = R::parse_when(&now).ok_or("now 要寫成 YYYY-MM-DD HH:MM")?;
+    let mut list = R::Store::from_json(&store);
+    let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let out = match op.as_str() {
+        "add" => Value::from(list.add(arg("text"), arg("when"), arg("repeat"), now)),
+        "cancel" => Value::from(list.cancel(arg("id"))),
+        "list" => Value::from(list.list_text()),
+        "fire" => Value::from(list.fire(now).iter().map(R::Reminder::to_json).collect::<Vec<_>>()),
+        _ => return Err(format!("不認得的操作：{op}")),
+    };
+    Ok(json!({ "store": list.to_json(), "out": out }))
+}
+
+#[tauri::command]
+fn app_attention(app: AppHandle) {
+    #[cfg(desktop)]
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+}
+
 #[tauri::command]
 fn app_exit(app: AppHandle) {
     app.exit(0);
 }
 
+fn install_web_host() {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let Ok(http) = nslm_core::web::http_client() else { return };
+        nslm_core::web::set_web_host(Some(nslm_core::web::WebHost {
+            fetch: Arc::new(move |url: &str| {
+                let http = http.clone();
+                let url = url.to_string();
+                std::thread::spawn(move || {
+                    tauri::async_runtime::block_on(async move { nslm_core::web::http_get(&http, &url).await })
+                })
+                .join()
+                .map_err(|_| "查網頁執行緒異常結束".to_string())?
+            }),
+            page: Some(Arc::new(|url: &str| {
+                let url = url.to_string();
+                std::thread::spawn(move || {
+                    tauri::async_runtime::block_on(async move { nslm_core::fetch::http_page(&url).await })
+                })
+                .join()
+                .unwrap_or(Err(nslm_core::fetch::FetchError::Offline))
+            })),
+        }));
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    device::install();
+    install_web_host();
     let builder = tauri::Builder::default();
-    // 桌面版只開一個：第二次啟動把已經開著的視窗叫到前面（兩個視窗會互相蓋掉對方存的對話）
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
         if let Some(w) = app.get_webview_window("main") {
@@ -238,21 +437,24 @@ pub fn run() {
     }));
     builder
         .setup(|app| {
-            // 資料夾：預設是系統給這個應用程式的資料夾（Windows：%APPDATA%\app.nslm.chat\store）；
-            // 測試或想放在別處時用環境變數 NSLM_APP_DATA 指定
             let root = match std::env::var_os("NSLM_APP_DATA").filter(|v| !v.is_empty()) {
                 Some(custom) => PathBuf::from(custom),
                 None => app.path().app_data_dir()?,
             };
-            // 裝置上的模型：資料夾底下的 models\；開發時可以用 NSLM_MODELS_DIR 指到別處（例如專案的 models\）
             let models_dir = std::env::var_os("NSLM_MODELS_DIR").filter(|v| !v.is_empty()).map_or_else(|| root.join("models"), PathBuf::from);
             let _ = fs::create_dir_all(&models_dir);
+            let mut local = local::LocalState::new(models_dir);
+            local.llama_dir = local::llama_dir(app.path().resource_dir().ok());
+            local.sessions = Arc::new(Mutex::new(nslm_core::sessions::SessionStore::open(root.join("sessions"))?));
+            local.remote_cache = root.join("remote");
             app.manage(AppState {
                 client: Client::new()?,
                 store: Mutex::new(Store::open(root.join("store"))?),
                 chats: Mutex::default(),
-                local: Arc::new(local::LocalState::new(models_dir)),
+                local: Arc::new(local),
                 ort_dylib: local::ort_dylib(app.path().resource_dir().ok()),
+                downloader: nslm_core::models::downloader()?,
+                downloads: Mutex::default(),
             });
             Ok(())
         })
@@ -266,8 +468,26 @@ pub fn run() {
             chat_cancel,
             local_get,
             local_chat_start,
+            remote_models,
+            local_tool_decide,
+            session_get,
+            session_op,
+            session_delete,
+            local_perf,
+            local_device,
+            local_precision,
+            local_preload,
+            models_manifest,
+            models_installed,
+            models_download,
+            models_cancel,
+            models_delete,
+            models_verify,
+            models_import,
             save_export,
             app_info,
+            reminders,
+            app_attention,
             app_exit,
         ])
         .run(tauri::generate_context!())

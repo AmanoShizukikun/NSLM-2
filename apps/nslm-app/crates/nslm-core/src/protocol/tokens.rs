@@ -1,13 +1,9 @@
-//! nslm-chat/1.1 的特殊 token（`src/nslm/protocol/special_tokens.py`）。ID 0–63 永久保留給控制 token。
-
 use std::sync::OnceLock;
 
 pub const PROTOCOL_VERSION: &str = "nslm-chat/1.1";
 pub const NUM_RESERVED_IDS: u32 = 64;
-/// INVISIBLE SEPARATOR：把不受信任文字裡的 `<|` 改成 `<⁣|`，分詞器就比對不到控制 token
 pub const ESCAPE_CHAR: char = '\u{2063}';
 
-/// 抽象表情（順序＝ID 順序，14–25）
 pub const EMOTIONS: [&str; 12] =
     ["neutral", "happy", "sad", "angry", "surprised", "relaxed", "shy", "worried", "playful", "sleepy", "serious", "love"];
 
@@ -26,7 +22,6 @@ pub const AUDIO: u32 = 11;
 pub const VIDEO: u32 = 12;
 pub const TOOL_END: u32 = 13;
 
-/// 64 個控制 token 的文字，索引＝ID
 pub fn control_tokens() -> &'static [String] {
     static TOKENS: OnceLock<Vec<String>> = OnceLock::new();
     TOKENS.get_or_init(|| {

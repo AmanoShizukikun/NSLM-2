@@ -1,7 +1,3 @@
-/* NSLM-2 WebUI（純 JavaScript，沒有外部套件）。
-   版面像 Discord：左側對話列表（可收合）、中間聊天、右側角色資料；設定與通話是全螢幕的覆蓋層。
-   效能：串流時只更新正在生成那則的 textContent，一個畫面影格最多更新一次（低效能模式再放慢到約 8 次／秒），
-   結束才把 markdown 渲染成 HTML；localStorage 的寫入合併成延遲寫入。 */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -20,33 +16,40 @@ const SLIDERS = [
 ];
 const EFFORT_LABEL = { low: "低", mid: "中", high: "高", max: "最高" };
 const EFFORT_HINT = { low: "最快", mid: "平衡", high: "仔細", max: "最仔細、最慢" };
-// 2026-11-23：思考開關和推理強度合成一排——關、低、中、高、最高（資料還是 think＋effort 兩個欄位，「關」＝think: false）
 const EFFORT_OPTS = { off: "關", ...EFFORT_LABEL };
 const effortSegs = (cur, attr) => Object.keys(EFFORT_OPTS).map((k) =>
   `<button class="${k === cur ? "on" : ""}" role="radio" aria-checked="${k === cur}" ${attr}="${k}">${EFFORT_OPTS[k]}</button>`).join("");
-// 2026-11-23 自適應思考：用推理強度訓練的模型（/api/info 的 models[].think_effort）把強度寫進提示，引導思考深度；
-// 思考只有一個硬上限（info.think_hard_cap，4096）。舊模型照舊：強度換算成思考上限（info.efforts）。
-const THINK_CAP_FALLBACK = 4096;
-const THINK_DEPTH_FALLBACK = { low: 64, mid: 256, high: 1024, max: 4096 };   // 和 nslm.protocol.render.THINK_EFFORT_DEPTH 一樣
+const effortSlider = (cur, attr) => {
+  const keys = Object.keys(EFFORT_OPTS), at = Math.max(0, keys.indexOf(cur));
+  return `<div class="eff-slider" role="radiogroup" aria-label="推理強度" style="--n:${keys.length};--at:${at}"><i class="eff-fill"></i>${keys.map((k, i) =>
+    `<button class="${i === at ? "on" : i < at ? "done" : ""}" role="radio" aria-checked="${i === at}" tabindex="${i === at ? 0 : -1}" ${attr}="${k}"><i class="dot"></i><span>${EFFORT_OPTS[k]}</span></button>`).join("")}</div>`;
+};
+document.addEventListener("keydown", (e) => {
+  const b = e.target.closest?.(".eff-slider button");
+  if (!b || !/^Arrow(Left|Right|Up|Down)$/.test(e.key)) return;
+  const sib = /Left|Down/.test(e.key) ? b.previousElementSibling : b.nextElementSibling;
+  if (sib?.tagName !== "BUTTON") return;
+  e.preventDefault();
+  const attr = [...sib.attributes].find((a) => a.name.startsWith("data-"))?.name;
+  sib.click();
+  if (attr) document.querySelector(`.eff-slider [${attr}="${sib.getAttribute(attr)}"]`)?.focus();
+});
+const THINK_DEPTH_FALLBACK = { low: 64, mid: 128, high: 256, max: 512 };
 function effortHint(model, effort) {
-  const m = modelInfo(model);
-  if (m?.think_effort) {
-    const depth = (state.info?.think_effort_depth || THINK_DEPTH_FALLBACK)[effort];
-    return `思考深度約 ${depth} token 以內（題目需要才想深）· 上限 ${state.info?.think_hard_cap || THINK_CAP_FALLBACK} token`;
-  }
-  const eff = state.info?.efforts || {};
-  return `思考 ≤ ${eff[effort] || "?"} token · ${EFFORT_HINT[effort]}`;
+  return `思考 ≤ ${(state.info?.think_budget || THINK_DEPTH_FALLBACK)[effort]} token · ${EFFORT_HINT[effort]}`;
 }
 const SUGGEST = ["今天過得怎麼樣？", "推薦我一部動畫", "陪我聊聊天", "說說你自己吧"];
 const NAME_COLORS = { 天藍: "#9FD3F0", 薄荷: "#9EE6C9", 薰衣草: "#C9B6F2", 杏桃: "#F4B860", 櫻花: "#F48FB6" };
 const DEFAULTS = {
-  nickname: "", nameColor: "天藍", theme: "dark", low: false, autoLow: true,
+  nickname: "", avatar: "", nameColor: "天藍", theme: "dark", low: false, autoLow: true,
   anim: true, markdown: true, dimAct: true, aiTag: false, stats: { tps: true, tokens: true, ttft: true, time: false, stop: false },
   adultRemember: false, adultOn: false, ctx: 0,
   model: "", think: true, effort: "mid", showThink: true, preset: "balanced",
   gen: { ...PRESETS.balanced, max_new_tokens: 320 }, greedy: false, turns: 12, enterSend: true,
+  look3d: { scene: "room", time: "auto", shade: "toon", shadow: 0.45, rim: 0.25, lines: "hair", width: 1, color: "#4a0c22", quality: "auto", v: 6 },
+  stageIdle: 3,
   memory: [], stage: "live2d", stageOpt: { live2dModel: "長門櫻", idle: "待機", lipsync: true, model3d: "長門櫻（FBX）", light: "glsl", grid: true, action: "揮手" },
-  tts: false, sideOpen: true, profileOpen: true, defaultCard: "nagato_sakura", clock: true, autoMemory: true, toolMode: false, lore: true,
+  tts: false, sideOpen: true, profileOpen: true, defaultCard: "nagato_sakura", autoMemory: true, toolsOn: true, toolRules: {}, compactPct: 0, compactOff: false, lore: true, toolsOff: [], permMode: "auto", recallArchive: false,
   device: "auto",
 };
 
@@ -56,7 +59,6 @@ const state = {
   call: null, ctxTimer: 0, mem: { facts: [], notes: [] }, allowLowVram: false,
 };
 
-// ---------------------------------------------------------------- 儲存
 function load(key, fallback) {
   try { const v = JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch { return fallback; }
 }
@@ -73,19 +75,44 @@ function saveNow() {
   }
 }
 window.addEventListener("beforeunload", saveNow);
+const LINE_PX = [0.4, 3];
+const LOOK_QUALITY = [["auto", "自動"], ["verylow", "極低"], ["low", "低"], ["medium", "中"], ["high", "高"], ["ultra", "超高"]];
+function qualityHint(q, runtime) {
+  const now = runtime?.quality, name = Object.fromEntries(LOOK_QUALITY);
+  return "極低：解析度最低、不畫線、房間的光照簡化，給很舊的手機。低：她有線、家具沒有、不反鋸齒。中：全部的線、反鋸齒。"
+    + "高：解析度與線都更細緻。超高：最清楚，顯示卡要夠力。"
+    + (q === "auto" ? `自動看這台裝置的顯示晶片選${now ? `（現在是「${name[now]}」）` : ""}，格數一直太低時才自己降解析度。` : "選了固定的檔位就照那一檔，不會自己變。");
+}
+const lookLabel = (key, v) => (key === "width" ? `${Number(v).toFixed(1)} 像素` : `${Math.round(v * 100)}%`);
 function mergeSettings(saved) {
   const s = { ...structuredClone(DEFAULTS), ...(saved || {}) };
   s.stats = { ...DEFAULTS.stats, ...(saved?.stats || {}) };
   s.gen = { ...DEFAULTS.gen, ...(saved?.gen || {}) };
   s.stageOpt = { ...DEFAULTS.stageOpt, ...(saved?.stageOpt || {}) };
+  s.look3d = { ...DEFAULTS.look3d, ...(saved?.look3d || {}) };
+  if ((s.look3d.v || 0) < 3) { if (s.look3d.color === "#5a2233") s.look3d.color = DEFAULTS.look3d.color; s.look3d.v = 3; }
+  if (s.look3d.v < 4) { s.look3d.width = DEFAULTS.look3d.width; s.look3d.v = 4; }
+  if (s.look3d.v < 5) { if (s.look3d.width === 1.2) s.look3d.width = DEFAULTS.look3d.width; s.look3d.v = 5; }
+  if (s.look3d.v < 6) { if (s.look3d.quality === "lite") s.look3d.quality = "low"; s.look3d.v = 6; }
   if (!EFFORT_LABEL[s.effort]) s.effort = "mid";
-  // 一次性遷移：設定集檢索在 2026-11-14 量測後改成預設開啟；舊版存下來的 lore: false 是當時的預設值，不是使用者自己關的
   const done = Array.isArray(s.migrated) ? s.migrated : [];
   if (!done.includes("lore-default-on")) { s.lore = true; s.migrated = [...done, "lore-default-on"]; }
+  if (!(s.migrated || []).includes("tools-master")) {
+    if (saved && saved.clock === false && !s.toolsOff.includes("now")) s.toolsOff = [...s.toolsOff, "now"];
+    s.toolsOn = true;
+    s.migrated = [...(s.migrated || []), "tools-master"];
+  }
+  delete s.clock; delete s.toolMode;
+  delete s.skills;
+  if (!s.toolRules || typeof s.toolRules !== "object") s.toolRules = {};
+  if (Number(s.autocompact) === -1) s.compactOff = true;
+  delete s.autocompact;
+  s.compactOff = !!s.compactOff;
+  s.compactPct = compactPctValid(Number(s.compactPct));
+  s.ctx = Math.max(0, Math.trunc(Number(s.ctx)) || 0);
   return s;
 }
 
-// ---------------------------------------------------------------- 小工具
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const icon = (name, cls = "") => `<svg class="i ${cls}"><use href="#i-${name}"/></svg>`;
@@ -110,7 +137,7 @@ function dialog(text, { input = null, okText = "確定" } = {}) {
     if (input !== null) inp.select();
   });
 }
-function choose(text, options) {         // 多個選項的對話框：options = [[值, 文字], …]，第一個是主要選項
+function choose(text, options) {
   return new Promise((resolve) => {
     const d = $("choiceDlg");
     $("choiceText").textContent = text;
@@ -120,7 +147,7 @@ function choose(text, options) {         // 多個選項的對話框：options =
     d.showModal();
   });
 }
-function nowText(d = new Date()) {     // 送給模型的「現在時間」（scene）：用瀏覽器的時區
+function nowText(d = new Date()) {
   const wk = "日一二三四五六"[d.getDay()];
   const h = d.getHours(), part = h < 5 ? "凌晨" : h < 11 ? "早上" : h < 13 ? "中午" : h < 18 ? "下午" : "晚上";
   const h12 = h % 12 === 0 ? 12 : h % 12;
@@ -155,12 +182,44 @@ function readJsonFile() {
     input.click();
   });
 }
+const AVATAR_PX = 160, AVATAR_MAX_MB = 12;
+function readAvatarFile() {
+  return new Promise((resolve) => {
+    const input = $("imgIn");
+    input.onchange = () => {
+      const f = input.files[0];
+      input.value = "";
+      if (!f) return resolve(null);
+      if (!f.type.startsWith("image/")) { toast("請選擇圖片檔"); return resolve(null); }
+      if (f.size > AVATAR_MAX_MB * 1024 * 1024) { toast(`圖片太大了（上限 ${AVATAR_MAX_MB} MB）`); return resolve(null); }
+      const url = URL.createObjectURL(f), img = new Image();
+      img.onload = () => {
+        const side = Math.min(img.naturalWidth, img.naturalHeight), cv = document.createElement("canvas");
+        cv.width = cv.height = AVATAR_PX;
+        cv.getContext("2d").drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, AVATAR_PX, AVATAR_PX);
+        URL.revokeObjectURL(url);
+        resolve(cv.toDataURL("image/jpeg", 0.88));
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); toast("讀不到這張圖片"); resolve(null); };
+      img.src = url;
+    };
+    input.click();
+  });
+}
+function paintMe(node) {
+  const a = state.settings.avatar;
+  node.style.backgroundImage = a ? `url("${a}")` : "";
+  node.style.backgroundSize = a ? "cover" : "";
+  node.style.backgroundPosition = a ? "center" : "";
+}
+const myInitial = () => state.settings.avatar ? "" : (state.settings.nickname || "你").slice(0, 1);
 function autosize(t, max = 200) {
   t.style.height = "auto";
   t.style.height = Math.min(t.scrollHeight, max) + "px";
   t.style.overflowY = t.scrollHeight > max ? "auto" : "hidden";
 }
 function closePops(except) {
+  if (except !== "modelPop") { $("modelMore").hidden = true; state.moreModels = false; }
   for (const [pop, btn] of [["attachMenu", "attachBtn"], ["modelPop", "modelChip"], ["ctxPop", "ctxBtn"]]) {
     if (pop === except) continue;
     $(pop).hidden = true;
@@ -175,7 +234,6 @@ function togglePop(pop, btn, render) {
   $(btn).setAttribute("aria-expanded", String(open));
 }
 
-// ---------------------------------------------------------------- markdown（精簡版：程式碼、粗體、引用、清單、動作括號）
 function inline(s) {
   return s.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/（[^（）\n]{1,120}）/g, '<span class="act">$&</span>');
@@ -209,21 +267,20 @@ function md(src) {
   return out.join("");
 }
 
-// ---------------------------------------------------------------- 外觀：主題、低效能模式
 function lowActive() { return state.settings.low || (state.settings.autoLow && state.autoLowHit); }
 function applyLook() {
   const s = state.settings;
   const theme = s.theme === "auto" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : s.theme;
-  if (document.documentElement.dataset.theme !== theme) {   // 換主題時先關轉場，不然按鈕會慢慢變色
+  if (document.documentElement.dataset.theme !== theme) {
     document.documentElement.classList.add("theming");
     setTimeout(() => document.documentElement.classList.remove("theming"), 50);
   }
   document.documentElement.dataset.theme = theme;
-  void document.body.offsetWidth;   // 立刻套用新顏色（在轉場關閉的時候）
+  void document.body.offsetWidth;
   document.documentElement.classList.toggle("low", lowActive() || !s.anim);
   $("messages").classList.toggle("plain", !s.dimAct);
   $("app").classList.toggle("side-closed", !s.sideOpen);
-  const rail = !s.sideOpen;                 // 側欄收成圖示列時，LOGO 與搜尋是按鈕
+  const rail = !s.sideOpen;
   $("sideLogo").tabIndex = rail ? 0 : -1;
   $("sideLogo").title = rail ? "展開側欄（Ctrl＋B）" : "";
   $("searchBox").tabIndex = rail ? 0 : -1;
@@ -233,28 +290,24 @@ function applyLook() {
   $("ttsToggle").setAttribute("aria-pressed", String(s.tts));
   const nick = s.nickname || "你";
   $("meName").textContent = nick;
-  $("meInitial").textContent = nick.slice(0, 1);
+  $("meInitial").textContent = myInitial();
+  paintMe($("meAv"));
   $("meStatus").textContent = state.sending ? "等待回覆中" : "線上";
 }
 async function detectLowEnd() {
   let hit = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
   try {
     if (!hit && navigator.getBattery) { const b = await navigator.getBattery(); hit = !b.charging && b.level < 0.95; }
-  } catch { /* 不支援電池資訊 */ }
+  } catch {}
   state.autoLowHit = hit;
 }
 
-// ---------------------------------------------------------------- 模型
+const OFFICIAL_MODEL = /^NSLM-\d+-\d+[MB](-\d{4})?(-(GGUF|ONNX))?$/;
 function modelInfo(name) { return (state.info?.models || []).find((m) => m.name === name) || null; }
 function modelLabel(name) {
   const info = modelInfo(name);
   if (info?.kind === "remote") return info.label;
-  const names = (state.info?.models || []).filter((m) => m.kind !== "remote").map((m) => m.name);
-  const latest = names.filter((n) => /-r\d+$/.test(n)).sort((a, b) => Number(b.match(/(\d+)$/)[1]) - Number(a.match(/(\d+)$/)[1]))[0];
-  if (name === latest) return name.replace(/-r\d+$/, "");                     // 最新的一輪顯示成「NSLM-2-90M」
-  if (/-r\d+$/.test(name)) return name.replace(/-r(\d+)$/, " r$1");
-  if (names.some((n) => n.startsWith(name + "-r"))) return name + " r1";
-  return name.replace(/-Base$/, " Base");
+  return name.replace(/-r(\d+)$/, " r$1").replace(/-(Base|GGUF|ONNX)$/, " $1");
 }
 function convModel(conv) {
   const want = conv?.model || state.settings.model;
@@ -264,7 +317,6 @@ function thinkAvail(name) { const m = modelInfo(name); return !!(m && m.chat); }
 function convThink(conv) { return thinkAvail(convModel(conv)) && (conv?.think ?? state.settings.think); }
 function convEffort(conv) { return conv?.effort || state.settings.effort; }
 
-// ---------------------------------------------------------------- 角色卡
 const NONE_CARD = { id: "", card: null };
 function cardById(id) { return state.cards.find((c) => c.id === id) || (id === "" ? NONE_CARD : null); }
 function convCard(conv) {
@@ -277,12 +329,12 @@ function paintAvatar(node, entry) {
   node.style.backgroundImage = "";
   if (entry && entry.avatar) node.style.backgroundImage = `url("/${entry.avatar}")`;
   else if (entry && entry.card) node.textContent = entry.card.name.slice(0, 1);
-  else node.style.backgroundImage = 'url("/static/logo-256.png")';       // NS-LM 助理（沒有角色卡）：用 LOGO
+  else node.style.backgroundImage = 'url("/static/logo-256.png")';
 }
 async function refreshCards() {
   const builtin = (state.info.builtin_cards || []).map((c) => ({ ...c, builtin: true }));
   let server = [];
-  try { server = await (await fetch("/api/cards")).json(); } catch { /* 伺服器沒回應：只用內建 */ }
+  try { server = await (await fetch("/api/cards")).json(); } catch {}
   state.cards = [...builtin, ...server.filter((s) => !builtin.some((b) => b.id === s.id))];
 }
 async function saveCard(id, card) {
@@ -293,7 +345,6 @@ async function saveCard(id, card) {
   return j.id;
 }
 
-// ---------------------------------------------------------------- 對話
 function activeConv() { return state.convs.find((c) => c.id === state.activeId) || null; }
 function newConv({ temp = false } = {}) {
   const conv = {
@@ -301,7 +352,7 @@ function newConv({ temp = false } = {}) {
     cardId: state.settings.defaultCard, system: "", memory: [], scene: "",
     model: "", think: null, effort: "", temp,
   };
-  state.convs = state.convs.filter((c) => c.messages.length);   // 還沒送出訊息的空對話（一般、臨時）直接丟掉
+  state.convs = state.convs.filter((c) => c.messages.length);
   state.convs.unshift(conv);
   state.activeId = conv.id;
   saveSoon();
@@ -321,7 +372,7 @@ function renderConvList() {
   const temps = state.convs.filter((c) => c.temp);
   const rest = state.convs.filter((c) => !c.temp).sort((a, b) => b.updated - a.updated);
   const add = (c, g) => {
-    if (!c.messages.length) return;       // 還沒送出訊息的新對話不列出來
+    if (!c.messages.length) return;
     if (q && !(c.title.toLowerCase().includes(q) || c.messages.some((m) => m.content.toLowerCase().includes(q)))) return;
     if (g !== group) {
       group = g;
@@ -360,6 +411,7 @@ $("convList").addEventListener("click", async (e) => {
     if (!(await dialog(`刪除「${conv.title}」？這段對話會從這個瀏覽器移除。`, { okText: "刪除" }))) return;
     if (state.sending && conv.id === state.activeId) state.abort?.abort();
     state.convs = state.convs.filter((c) => c !== conv);
+    dropSession(conv.id);
     if (state.activeId === conv.id) state.activeId = state.convs.find((c) => !c.temp)?.id || newConv().id;
     saveSoon();
     renderAll();
@@ -374,7 +426,6 @@ async function renameConv(conv) {
   if (t && t.trim()) { conv.title = t.trim().slice(0, 60); saveSoon(); renderConvList(); renderHead(); }
 }
 
-// ---------------------------------------------------------------- 標題列、角色資料
 function renderHead() {
   const conv = activeConv();
   const temp = !!conv?.temp;
@@ -390,17 +441,18 @@ function renderHead() {
 function allMemory(conv) { return [...memFacts().map((f) => f.text), ...(conv?.memory || [])]; }
 function memFacts() { return (state.mem.facts || []).filter((f) => !f.valid_to); }
 async function refreshMemory() {
-  try { state.mem = await (await fetch("/api/memory")).json(); } catch { /* 伺服器沒回應 */ }
+  try { state.mem = await (await fetch("/api/memory")).json(); } catch {}
   renderProfile();
   if (!$("settings").hidden && state.page === "memory") renderSettings();
 }
-async function migrateMemory() {   // 舊版存在瀏覽器的全域記憶搬到伺服器的記憶庫
+async function migrateMemory() {
   const old = state.settings.memory || [];
   if (!old.length) return;
   for (const t of old) await fetch("/api/memory", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: t }) }).catch(() => null);
   state.settings.memory = [];
   saveSoon();
 }
+const memFileFacts = (body) => String(body || "").split("\n").map((x) => x.replace(/^-\s*(\[stated\]\s*)?/, "").trim()).filter(Boolean);
 function since(iso) { return iso ? iso.slice(0, 10).replace(/-/g, "/") : ""; }
 function renderProfile() {
   const conv = activeConv();
@@ -409,11 +461,12 @@ function renderProfile() {
   $("pName").textContent = cardName(entry);
   $("pBadge").textContent = !entry.card ? "沒有角色卡" : entry.builtin ? "內建角色卡" : "自訂角色卡";
   $("pIntro").textContent = entry.intro || entry.card?.background || (entry.card ? "這張角色卡還沒有寫背景。" : "沒有使用角色卡：模型會用一般助理的方式回答。");
-  const items = [...memFacts().map((f) => ({ t: f.text, id: f.id, sub: `自 ${since(f.valid_from)}` })),
+  const items = [...(state.mem.files || []).map((f) => ({ t: `${f.title}　${memFileFacts(f.body).join("；")}`, file: f.title, sub: "記憶檔" })),
+    ...memFacts().map((f) => ({ t: f.text, id: f.id, sub: `自 ${since(f.valid_from)}` })),
     ...(state.mem.notes || []).slice(-8).reverse().map((n) => ({ t: n.text, id: n.id, sub: since(n.time) })),
     ...(conv?.memory || []).map((t, i) => ({ t, c: i, sub: "這段對話" }))];
   $("memList").innerHTML = items.length
-    ? items.map((m) => `<li><span>${esc(m.t)}<em class="mem-sub">${esc(m.sub || "")}</em></span><button class="ib" title="忘掉" aria-label="刪除記憶" data-mem="${m.id ? "s" + m.id : "c" + m.c}">${icon("x", "s14")}</button></li>`).join("")
+    ? items.map((m) => `<li><span>${esc(m.t)}<em class="mem-sub">${esc(m.sub || "")}</em></span><button class="ib" title="忘掉" aria-label="刪除記憶" data-mem="${m.file ? "f" + m.file : m.id ? "s" + m.id : "c" + m.c}">${icon("x", "s14")}</button></li>`).join("")
     : `<li class="empty">${state.settings.autoMemory ? "聊天時提到的重要事情（生日、住處、喜好、約定）會自動記在這裡；也可以按「＋ 新增」。" : "還沒有記憶。按「＋ 新增」記下你想讓角色記得的事。"}</li>`;
 }
 $("memList").addEventListener("click", (e) => {
@@ -421,6 +474,7 @@ $("memList").addEventListener("click", (e) => {
   if (!b) return;
   const k = b.dataset.mem;
   if (k[0] === "s") { fetch("/api/memory/" + encodeURIComponent(k.slice(1)), { method: "DELETE" }).then(refreshMemory); queueCtx(); return; }
+  if (k[0] === "f") { fetch("/api/memory/file/" + encodeURIComponent(k.slice(1)), { method: "DELETE" }).then(refreshMemory); queueCtx(); return; }
   activeConv()?.memory.splice(Number(k.slice(1)), 1);
   saveSoon(); renderProfile(); queueCtx();
 });
@@ -436,8 +490,6 @@ $("profileBtn").addEventListener("click", () => {
   if (matchMedia("(max-width: 1180px)").matches) { $("app").classList.remove("side-open"); $("app").classList.toggle("profile-force"); return; }
   state.settings.profileOpen = !state.settings.profileOpen; saveSoon(); applyLook();
 });
-// 手機寬度的角色資料是底部面板（樣式在 style.css）：從拉桿往下拖，或內容已經捲到頂時從任何地方往下拖，
-// 拖超過一段（或很快地往下滑）就關；沒拖夠會彈回去。內容還沒捲到頂時是一般的捲動。和開發板頁面 nslm_server_ui.html 的 sheetDrag 相同。
 function sheetDrag(el, close) {
   let y0 = 0, dy = 0, t0 = 0, active = false, grip = false;
   el.addEventListener("touchstart", (e) => {
@@ -450,7 +502,7 @@ function sheetDrag(el, close) {
   el.addEventListener("touchmove", (e) => {
     if (!active) return;
     dy = e.touches[0].clientY - y0;
-    if (dy <= 0) {                           // 往上：交還給捲動（從拉桿開始的不捲）
+    if (dy <= 0) {
       el.classList.remove("dragging"); el.style.transform = "";
       if (!grip && dy < -4) active = false;
       return;
@@ -480,12 +532,14 @@ $("keepTemp").addEventListener("click", () => {
   saveSoon(); renderAll(); toast("已儲存成一般對話");
 });
 
-// ---------------------------------------------------------------- 訊息
 function statsText(m) {
   const s = m.stats, show = state.settings.stats;
   if (!s) return m.stopped ? "已停止" : "";
   if (s.guard) return "推論端防護的固定回覆";
+  if (s.direct) return s.slash === "harness" ? "指令：由程式處理，沒有經過模型" : "斜線指令：直接執行，沒有經過模型";
   const parts = [];
+  if (s.forced) parts.push(`指定工具 ${s.forced}`);
+  if (s.passes > 1) parts.push(`照計畫接著做了 ${s.passes - 1} 次`);
   if (show.tokens) parts.push(`${s.tokens} token`);
   if (show.tps) parts.push(`${s.tps} token/秒`);
   if (show.ttft && s.ttft !== undefined) parts.push(`首字 ${s.ttft} 秒`);
@@ -496,6 +550,14 @@ function statsText(m) {
   return parts.join(" · ");
 }
 function msgNode(m, idx, prev, conv) {
+  if (m.role === "event") {
+    const n = document.createElement("div");
+    n.className = "event-note";
+    n.dataset.idx = idx;
+    n.innerHTML = icon("bell") + "<span></span>";
+    n.lastChild.textContent = m.content;
+    return n;
+  }
   const entry = convCard(conv);
   const row = document.createElement("div");
   const ai = m.role === "assistant";
@@ -504,7 +566,7 @@ function msgNode(m, idx, prev, conv) {
   row.dataset.idx = idx;
   const av = document.createElement("span");
   av.className = "av" + (ai ? " ai" : "");
-  if (ai) paintAvatar(av, entry); else { av.textContent = (state.settings.nickname || "你").slice(0, 1); }
+  if (ai) paintAvatar(av, entry); else { av.textContent = myInitial(); paintMe(av); }
   row.append(av);
   const col = document.createElement("div");
   col.className = "col";
@@ -513,11 +575,18 @@ function msgNode(m, idx, prev, conv) {
     col.innerHTML = `<div class="who"><b class="${ai ? "name-ai" : "name-me"}"${nameColor}>${esc(ai ? cardName(entry) : state.settings.nickname || "你")}</b>${
       ai && state.settings.aiTag ? '<span class="ai-tag">AI</span>' : ""}<time>${stamp(m.ts)}</time></div>`;
   }
-  if (ai && m.think && state.settings.showThink) col.append(thinkNode(m, false));
-  if (ai && m.toolUse?.length) col.append(toolNode(m));
+  if (ai && m.steps?.length) {
+    const box = document.createElement("div");
+    box.className = "steps";
+    paintSteps(box, m, false);
+    col.append(box);
+  } else {
+    if (ai && m.think && state.settings.showThink) col.append(thinkNode(m, false));
+    if (ai && m.toolUse?.length) col.append(toolNode(m));
+  }
   const b = document.createElement("div");
   b.className = "body";
-  b.innerHTML = m.error ? `<span class="err">${esc(m.content)}</span>` : md(m.content);
+  b.innerHTML = m.error ? `<span class="err">${esc(m.content)}</span>` : m.stats?.direct ? esc(m.content).replace(/\n/g, "<br>") : md(m.content);
   col.append(b);
   if (ai) {
     const st = document.createElement("div");
@@ -537,12 +606,16 @@ function msgNode(m, idx, prev, conv) {
   return row;
 }
 function toolText(u) {
+  u = { ...u, result: String(u.result || "").replace(/\n〔計畫〕[^\n]*$/, "") };
   const first = String(u.result || "").split("\n")[0].replace(/^-\s*[a-z0-9]+(（[^）]*）)?/i, "").trim();
   if (u.name === "mem_search") return /沒有相關記憶/.test(u.result || "") ? "想了一下，沒有相關的記憶" : `想起了：${first}`;
+  if (/^mem_(write|edit|delete)$/.test(u.name)) return u.undone ? `已復原：${u.args.title || ""}` : /^錯誤/.test(u.result || "") ? (u.result || "") : `${u.label}：${u.args.title || ""}`;
   if (u.name === "mem_save") return u.undone ? `已復原：${u.args.text || ""}` : /^已記住/.test(u.result || "") ? `記住了：${u.args.text || ""}` : (u.result || "沒有記下");
   if (u.name === "calc") return `算了一下：${u.result}`;
-  if (u.name === "now") return "看了一下時間";
-  return `${u.label || u.name}：${u.result || ""}`;
+  if (u.name === "now" || u.name === "current_time") return "看了一下時間";
+  if (u.name === "mem_read") return /^錯誤/.test(u.result || "") ? first : `讀了記憶：${[].concat(u.args.titles ?? []).join("、")}`;
+  if (u.name === "web_fetch") return /^錯誤/.test(u.result || "") ? `${u.label || "讀了網頁"}：${first}` : `${u.label || "讀了網頁"}：${u.args.url || ""}`;
+  return `${u.sub ? "分身 · " : ""}${u.label || u.name}：${u.result || ""}`;
 }
 function toolNode(m) {
   const wrap = document.createElement("div");
@@ -557,6 +630,60 @@ function thinkNode(m, open) {
   wrap.innerHTML = `<button class="think-btn" aria-expanded="${open}">${icon("bulb", "bulb")}<span class="tl">${sec}</span> · 推理強度：${EFFORT_LABEL[m.effort] || "中"}${icon("right", "chev")}</button><div class="think-body"${open ? "" : " hidden"}></div>`;
   wrap.lastChild.textContent = m.think;
   return wrap;
+}
+const lastStep = (m) => m.steps?.[m.steps.length - 1];
+const WAIT_LABEL = { web_search: "正在查網頁", web_fetch: "正在讀網頁", kb_search: "正在查資料", calc: "正在計算", now: "正在看時間",
+  current_time: "正在看時間" };
+function waitLabel(name) {
+  return WAIT_LABEL[name] || (name.startsWith("mem_") ? "正在翻記憶" : /^(remind_|timer_)/.test(name) ? "正在處理提醒" : "正在執行");
+}
+function stepThink(m, text, now) {
+  let s = lastStep(m);
+  if (s?.k !== "think") { s = { k: "think", text: "", t0: now }; m.steps.push(s); }
+  s.text += text;
+}
+function stepClose(m, now) {
+  const s = lastStep(m);
+  if (s?.k === "think" && s.t0 !== undefined) { s.sec = +((now - s.t0) / 1000).toFixed(1); delete s.t0; }
+}
+function stepNode(m, s, first, open, live) {
+  const el = document.createElement("div");
+  el.className = "step step-" + s.k;
+  if (s.k === "think") {
+    const label = s.sec !== undefined ? `已思考 ${s.sec} 秒` : live ? "思考中…" : "思考過程";
+    el.innerHTML = `<button class="think-btn" aria-expanded="${open}">${icon("bulb", "bulb")}<span class="tl">${label}</span>${first ? ` · 推理強度：${EFFORT_LABEL[m.effort] || "中"}` : ""}${icon("right", "chev")}</button><div class="think-body"${open ? "" : " hidden"}></div>`;
+    el.lastChild.textContent = s.text.replace(/^\n+/, "");
+    return el;
+  }
+  if (s.k === "wait") {
+    const arg = Object.values(s.args || {}).map(String).join(" ").slice(0, 60);
+    const ic = icon(/_search$|^web_fetch$/.test(s.name) ? "search" : "bulb", "s14");
+    el.innerHTML = `<div class="tool-note">${ic}<span>${esc(waitLabel(s.name) + (arg ? `：${arg}` : ""))}</span></div>`;
+    return el;
+  }
+  const u = m.toolUse?.[s.i];
+  if (!u) { el.hidden = true; return el; }
+  const ic = icon(u.name === "mem_save" ? "check" : /_search$|^web_fetch$/.test(u.name) ? "search" : "bulb", "s14");
+  const undo = u.undo && !u.undone ? `<button class="tool-undo" data-act="undo-tool" data-tool="${s.i}" title="從記憶庫拿掉這一筆">復原</button>` : "";
+  const result = String(u.result || "").trim();
+  el.innerHTML = `<button class="tool-btn${u.risk === "yellow" ? " write" : ""}" aria-expanded="false">${ic}<span>${esc(toolText(u))}</span>${result ? icon("right", "chev") : ""}</button>${undo}${result ? '<div class="tool-result" hidden></div>' : ""}`;
+  if (result) el.lastChild.textContent = result;
+  return el;
+}
+function paintSteps(box, m, live) {
+  const show = state.settings.showThink;
+  const firstThink = m.steps.findIndex((s) => s.k === "think");
+  m.steps.forEach((s, i) => {
+    const old = box.children[i];
+    if (old && old.dataset.live !== "1") return;
+    const el = stepNode(m, s, i === firstThink, live && s.k === "think", live);
+    if (s.k === "think") {
+      if (!show) el.hidden = true;
+      if (live && s.sec === undefined) el.dataset.live = "1";
+    }
+    if (s.k === "wait") el.dataset.live = "1";
+    if (old) old.replaceWith(el); else box.append(el);
+  });
 }
 function renderMessages() {
   const conv = activeConv();
@@ -573,8 +700,9 @@ function renderMessages() {
     paintAvatar(w.querySelector(".av"), entry);
     frag.append(w);
   } else {
-    const start = Math.max(0, conv.messages.length - 200);   // 很長的對話只畫最後 200 則
+    const start = Math.max(0, conv.messages.length - 200);
     let day = "";
+    const foldAt = compactIndex(conv);
     conv.messages.slice(start).forEach((m, i) => {
       const d = new Date(m.ts).toLocaleDateString("zh-TW", { year: "numeric", month: "long", day: "numeric" });
       if (d !== day) {
@@ -585,12 +713,31 @@ function renderMessages() {
         frag.append(h);
       }
       frag.append(msgNode(m, start + i, i ? conv.messages[start + i - 1] : null, conv));
+      if (start + i === foldAt) frag.append(compactNode(conv));
     });
   }
   box.replaceChildren(frag);
   box.scrollTop = box.scrollHeight;
   if (state.call) renderCallChat();
 }
+const inHistory = (m) => !m.error && !m.reminder && !m.slash && (m.role === "user" || m.role === "assistant") && m.content;
+function compactIndex(conv) {
+  const upto = conv?.compact?.upto || 0;
+  if (!upto) return -1;
+  let n = 0;
+  for (let i = 0; i < conv.messages.length; i++) if (inHistory(conv.messages[i]) && ++n === upto) return i;
+  return -1;
+}
+function compactNode(conv) {
+  const n = document.createElement("div");
+  n.className = "event-note compact-note";
+  n.title = "點一下看摘要";
+  n.innerHTML = icon("temp") + `<span>以上 ${conv.compact.upto} 則已整理成摘要；需要時她仍然可以回想原文</span><p hidden></p>`;
+  n.lastChild.textContent = "摘要：" + (conv.compact.summary || "");
+  n.addEventListener("click", () => { n.lastChild.hidden = !n.lastChild.hidden; });
+  return n;
+}
+const dropSession = (id) => fetch("/api/session/" + encodeURIComponent(id), { method: "DELETE" }).catch(() => {});
 $("messages").addEventListener("click", async (e) => {
   const pc = e.target.closest("[data-pickcard]");
   if (pc) {
@@ -603,11 +750,13 @@ $("messages").addEventListener("click", async (e) => {
   }
   const sug = e.target.closest(".suggest button");
   if (sug) { send(sug.textContent); return; }
-  const tb = e.target.closest(".think-btn");
+  const tb = e.target.closest(".think-btn, .tool-btn");
   if (tb) {
+    const panel = tb.parentElement.querySelector(":scope > .think-body, :scope > .tool-result");
+    if (!panel) return;
     const open = tb.getAttribute("aria-expanded") !== "true";
     tb.setAttribute("aria-expanded", String(open));
-    tb.nextElementSibling.hidden = !open;
+    panel.hidden = !open;
     return;
   }
   const btn = e.target.closest("button[data-act]");
@@ -617,7 +766,7 @@ $("messages").addEventListener("click", async (e) => {
   const m = conv.messages[idx];
   const act = btn.dataset.act;
   if (act === "copy") { navigator.clipboard?.writeText(m.content).then(() => toast("已複製")); return; }
-  if (act === "undo-tool") {          // 黃燈工具（mem_save）：從記憶庫拿掉模型剛記下的那一筆
+  if (act === "undo-tool") {
     const u = m.toolUse?.[Number(btn.dataset.tool)];
     if (!u?.undo) return;
     fetch("/api/memory/" + encodeURIComponent(u.undo), { method: "DELETE" }).then(() => { u.undone = true; saveSoon(); renderMessages(); refreshMemory(); toast("已從記憶拿掉"); });
@@ -633,6 +782,8 @@ $("messages").addEventListener("click", async (e) => {
     return;
   }
   if (act === "regen") {
+    const prevMsg = conv.messages[idx - 1];
+    if (prevMsg?.role === "event") { conv.messages.splice(idx - 1); renderMessages(); send(prevMsg.content, { event: true }); return; }
     const lastUser = conv.messages.slice(0, idx).map((x) => x.role).lastIndexOf("user");
     if (lastUser < 0) return;
     const text = conv.messages[lastUser].content;
@@ -654,7 +805,6 @@ $("msgSearch").addEventListener("input", (e) => {
   first?.scrollIntoView({ block: "center" });
 });
 
-// ---------------------------------------------------------------- 朗讀（瀏覽器內建語音；語音模型接上前先用這個）
 function speak(text, force = false) {
   if (!("speechSynthesis" in window)) { if (force) toast("這個瀏覽器不支援朗讀"); return; }
   if (!force && !state.settings.tts && !(state.call && state.call.speak)) return;
@@ -674,7 +824,39 @@ $("ttsToggle").addEventListener("click", () => {
   toast(state.settings.tts ? "會朗讀新的回覆（瀏覽器內建語音）" : "已關閉朗讀");
 });
 
-// ---------------------------------------------------------------- 送出與串流
+const PERM_MODES = [["auto", "自動", "直接做，可以復原"], ["ask", "先問", "會改變東西或連網的操作先問我"], ["readonly", "唯讀", "只能查，不能改"]];
+const permMode = () => (PERM_MODES.some(([k]) => k === state.settings.permMode) ? state.settings.permMode : "auto");
+const CONFIRM_LABEL = { mem_save: "記住這件事", mem_write: "寫進記憶", mem_edit: "修改記憶", mem_delete: "刪掉記憶", remind_add: "設提醒", remind_cancel: "取消提醒",
+  web_search: "上網查", web_fetch: "讀網頁" };
+function confirmText(ev) {
+  const a = ev.args || {}, label = CONFIRM_LABEL[ev.name] || ev.label || ev.name;
+  let arg = Object.values(a).map(String).join(" ");
+  if (ev.name === "remind_add" && a.text !== undefined) {
+    const mm = Number(a.minute) > 0 ? ":" + String(a.minute).padStart(2, "0") : " 點";
+    const after = [a.in_hours !== undefined ? `${a.in_hours} 小時` : "", a.in_minutes !== undefined ? `${a.in_minutes} 分鐘` : ""].filter(Boolean).join(" ");
+    const when = a.when !== undefined ? String(a.when) : [after ? after + "後" : "", a.repeat, a.date, a.day, a.days !== undefined ? `${a.days} 天後` : "", a.period,
+      a.hour !== undefined ? `${a.hour}${mm}` : ""].filter(Boolean).join(" ");
+    arg = `${when}「${a.text}」`.trim();
+  } else if (ev.name === "mem_write" && a.title !== undefined) arg = `「${a.title}」${a.content || ""}`;
+  else if (ev.name === "mem_edit" && a.title !== undefined) arg = `「${a.title}」${a.old || ""} → ${a.new || ""}`;
+  else if (ev.name === "mem_delete" && a.title !== undefined) arg = `「${a.title}」`;
+  return arg ? `${label}：${arg.slice(0, 80)}` : label;
+}
+function archiveFor(conv, text) {
+  if (conv.temp || !(state.settings.recallArchive || /(^|[^A-Za-z0-9._-])[@＠](對話|chat(?![A-Za-z0-9_]))/i.test(String(text || "")))) return null;
+  const card = convCard(conv).id || "", out = [];
+  let left = 4000;
+  const stamp = (ms) => { const d = new Date(ms), z = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; };
+  for (const c of state.convs.filter((c) => !c.temp && c.id !== conv.id && (convCard(c).id || "") === card).sort((a, b) => b.updated - a.updated)) {
+    if (left <= 0) break;
+    const msgs = c.messages.filter((m) => !m.error && !m.reminder && (m.role === "user" || m.role === "assistant") && m.content)
+      .map((m) => ({ role: m.role, content: m.content, ...(m.slash ? { slash: true } : {}) })).slice(-left);
+    if (!msgs.length) continue;
+    out.push({ id: c.id, time: stamp(c.updated || c.created), card, adult: !!state.adult, temp: false, messages: msgs });
+    left -= msgs.length;
+  }
+  return out.length ? out.reverse() : null;
+}
 function payloadFor(conv, text) {
   const entry = convCard(conv);
   const g = state.settings.gen;
@@ -685,29 +867,33 @@ function payloadFor(conv, text) {
   }
   return {
     message: text, model: convModel(conv),
-    history: conv.messages.filter((m) => !m.error && (m.role === "user" || m.role === "assistant") && m.content).map((m) => ({ role: m.role, content: m.content })),
+    history: conv.messages.filter(inHistory).map((m) => ({ role: m.role, content: m.content })),
+    conv_id: conv.id, ...(archiveFor(conv, text) ? { archive: archiveFor(conv, text) } : {}),
     card: entry.card, card_id: entry.id || "", user_nickname: state.settings.nickname || null, system: conv.system, memory: conv.memory || [], scene: conv.scene,
-    history_turns: state.settings.turns, now: state.settings.clock ? nowText() : null,
+    history_turns: state.settings.turns, now: toolsOn() && ["current_time", "now"].some((n) => enabledTools().includes(n)) ? nowText() : null,
     options: { thinking: convThink(conv), adult: state.adult, auto_memory: state.settings.autoMemory && !conv.temp, temp: !!conv.temp,
-      tools: !!state.settings.toolMode, lore: !!state.settings.lore },
+      tools: toolsOn(), lore: !!state.settings.lore, mode: permMode(), ...(enabledTools() ? { enabled_tools: enabledTools() } : {}),
+      rules: state.settings.toolRules || {}, autocompact: compactTokens(conv) },
     gen: { ...g, greedy: state.settings.greedy, effort,
-      max_think_tokens: modelInfo(convModel(conv))?.think_effort ? (state.info?.think_hard_cap || THINK_CAP_FALLBACK)
-        : ((state.info?.efforts || {})[effort] || 80) },
-    device: state.settings.device || "auto", allow_low_vram: !!state.allowLowVram, ctx: state.settings.ctx || 0,
+      max_think_tokens: (state.info?.think_budget || THINK_DEPTH_FALLBACK)[effort] || 128 },
+    device: state.settings.device || "auto", allow_low_vram: !!state.allowLowVram, ctx: ctxWanted(conv),
   };
 }
-async function send(textArg) {
+async function send(textArg, opts = {}) {
   const fromInput = textArg === undefined;
   const text = (textArg ?? $("input").value).trim();
   if (!text || state.sending) return;
   const conv = activeConv() || newConv();
-  const body = payloadFor(conv, text);
-  conv.messages.push({ role: "user", content: text, ts: Date.now() });
-  if (conv.title === "新對話") conv.title = text.replace(/\s+/g, " ").slice(0, 28);
+  const isEvent = !!opts.event;
+  const body = payloadFor(conv, isEvent ? "" : text);
+  if (isEvent) body.event = text;
+  conv.messages.push(isEvent ? { role: "event", content: text, ts: Date.now(), reminder: true } : { role: "user", content: text, ts: Date.now() });
+  const asked = conv.messages.at(-1);
+  if (!isEvent && conv.title === "新對話") conv.title = text.replace(/\s+/g, " ").slice(0, 28);
   conv.updated = Date.now();
-  if (fromInput) { $("input").value = ""; autosize($("input")); }
+  if (fromInput) { $("input").value = ""; autosize($("input")); $("slashMenu").hidden = true; }
   const thinking = body.options.thinking;
-  const reply = { role: "assistant", content: "", think: "", ts: Date.now(), effort: convEffort(conv) };
+  const reply = { role: "assistant", content: "", think: "", steps: [], ts: Date.now(), effort: convEffort(conv) };
   conv.messages.push(reply);
   renderMessages();
   renderConvList();
@@ -718,19 +904,19 @@ async function send(textArg) {
   bodyEl.classList.add("streaming");
   bodyEl.textContent = "";
   row.querySelector(".stats")?.remove();
+  const stepsEl = document.createElement("div");
+  stepsEl.className = "steps";
+  bodyEl.before(stepsEl);
   const ccBody = state.call ? $("ccList").querySelector(".cc-msg:last-child .body") : null;
   if (ccBody) { ccBody.classList.add("streaming"); ccBody.textContent = ""; }
-  let thinkWrap = null, t0 = performance.now(), tText = 0, timer = 0, confirmInfo = null;
+  let t0 = performance.now(), tText = 0, timer = 0, confirmInfo = null, fallback = false;
   const low = lowActive();
   const paint = () => {
     timer = 0;
     bodyEl.textContent = reply.content;
     if (ccBody) ccBody.textContent = reply.content;
-    if (reply.think && state.settings.showThink) {
-      if (!thinkWrap) { thinkWrap = thinkNode(reply, true); bodyEl.before(thinkWrap); }
-      thinkWrap.querySelector(".think-body").textContent = reply.think;
-    }
-    if (state.call && reply.content) showCaption(reply.content);
+    paintSteps(stepsEl, reply, true);
+    if (state.call && reply.content) caption("reply", reply.content);
     const box = $("messages");
     if (box.scrollHeight - box.scrollTop - box.clientHeight < 160) box.scrollTop = box.scrollHeight;
     if (ccBody) { const l = $("ccList"); l.scrollTop = l.scrollHeight; }
@@ -738,14 +924,20 @@ async function send(textArg) {
   const schedule = () => { if (!timer) timer = low ? setTimeout(paint, 120) : requestAnimationFrame(paint); };
 
   setSending(true, thinking);
+  if (state.call) { state.call.turn++; clearTimeout(replyCapTimer); state.stage?.userActive(); state.stage?.setState("thinking"); }
   state.abort = new AbortController();
   try {
     const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: state.abort.signal });
     if (!r.ok || !r.body) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
-    const reader = r.body.getReader();
+    if ((r.headers.get("content-type") || "").includes("application/json")) {
+      const j = await r.json().catch(() => ({}));
+      if (!j.fallback) throw new Error(j.error || "伺服器的回應看不懂");
+      fallback = true;
+    }
+    const reader = fallback ? null : r.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
-    for (;;) {
+    for (; reader;) {
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -756,16 +948,52 @@ async function send(textArg) {
         if (!line) continue;
         const ev = JSON.parse(line);
         if (ev.t === "text") {
-          if (!tText) { tText = performance.now(); if (reply.think) reply.thinkSec = +((tText - t0) / 1000).toFixed(1); setTyping("正在輸入…"); }
+          if (!tText) {
+            tText = performance.now();
+            if (reply.think) reply.thinkSec = +((tText - t0) / 1000).toFixed(1);
+            stepClose(reply, tText);
+            setTyping("正在輸入…");
+          }
           reply.content += ev.d; schedule();
-        } else if (ev.t === "think") { reply.think += ev.d; schedule(); }
-        else if (ev.t === "tool") { (reply.toolUse ||= []).push({ name: ev.name, label: ev.label, risk: ev.risk, result: ev.result, undo: ev.undo, args: ev.args || {} }); schedule(); }
+        } else if (ev.t === "think") {
+          reply.think += ev.d;
+          stepThink(reply, ev.d, reply.steps.length ? performance.now() : t0);
+          schedule();
+        }
+        else if (ev.t === "tool_start") {
+          stepClose(reply, performance.now());
+          reply.steps.push({ k: "wait", name: String(ev.name || ""), args: ev.args || {} });
+          setTyping(waitLabel(String(ev.name || "")) + "…");
+          schedule();
+        }
+        else if (ev.t === "tool") {
+          stepClose(reply, performance.now());
+          if (lastStep(reply)?.k === "wait") reply.steps.pop();
+          (reply.toolUse ||= []).push({ name: ev.name, label: ev.label, risk: ev.risk, result: ev.result, undo: ev.undo, args: ev.args || {}, ...(ev.sub ? { sub: true } : {}) });
+          reply.steps.push({ k: "tool", i: reply.toolUse.length - 1 });
+          schedule();
+          if (String(ev.name || "").startsWith("remind_")) refreshReminders();
+          if (/^mem_(write|edit|delete)$/.test(ev.name || "")) refreshMemory();
+        }
+        else if (ev.t === "compact") {
+          if (ev.reset) delete conv.compact;
+          else { conv.compact = { upto: ev.upto, summary: ev.summary }; if (!ev.manual) toast("較早的對話已經整理成摘要"); }
+        } else if (ev.t === "setting" && ev.key === "autocompact") { setCompactTokens(Number(ev.value) || 0, conv); saveSoon(); }
+        else if (ev.t === "fallback") fallback = true;
         else if (ev.t === "status" && ev.msg === "loading") { setTyping("正在載入模型…"); t0 = performance.now(); }
         else if (ev.t === "status" && ev.msg === "exporting") { setTyping("第一次用 CPU：正在轉換模型，約 1 分鐘…"); t0 = performance.now(); }
         else if (ev.t === "done") {
           reply.content = ev.text; reply.stats = ev.stats;
+          if (ev.stats?.direct && !isEvent) asked.slash = reply.slash = true;
           if (ev.stats?.ctx) conv.ctx = { used: ev.stats.ctx[0], max: ev.stats.ctx[1], parts: ev.stats.ctx_parts || null };
-        } else if (ev.t === "confirm") confirmInfo = ev;           // 例如 GPU 記憶體不夠：問使用者，不當成錯誤
+        } else if (ev.t === "confirm_tool") {
+          setTyping("等待你的確認…");
+          choose("要做這件事嗎？ " + confirmText(ev), [["allow", "允許"], ...(ev.always ? [["always", "這段對話都允許"]] : []), ["deny", "不要"]]).then((v) => {
+            fetch("/api/tool_confirm", { method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: ev.id, allow: v === "allow" || v === "always", always: v === "always" }) }).catch(() => {});
+            setTyping("正在輸入…");
+          });
+        } else if (ev.t === "confirm") confirmInfo = ev;
         else if (ev.t === "error") throw new Error(ev.msg);
       }
     }
@@ -774,24 +1002,29 @@ async function send(textArg) {
     else { reply.error = true; reply.content = "出錯了：" + err.message; }
   } finally {
     if (timer) { low ? clearTimeout(timer) : cancelAnimationFrame(timer); }
-    if (confirmInfo) {                     // 還沒生成：把這一輪拿掉，問完再重送
+    if (confirmInfo || fallback) {
       conv.messages.splice(conv.messages.length - 2, 2);
       if (!conv.messages.length) conv.title = "新對話";
     }
     if (!reply.content && !reply.error) reply.content = reply.stopped ? "（已停止）" : "（沒有回覆）";
     if (!reply.think) delete reply.think;
     else if (!reply.thinkSec) reply.thinkSec = +((performance.now() - t0) / 1000).toFixed(1);
+    stepClose(reply, performance.now());
+    reply.steps = reply.steps.filter((s) => s.k !== "wait");
+    if (!reply.steps.length) delete reply.steps;
     conv.updated = Date.now();
     setSending(false);
     renderMessages();
     renderConvList();
     renderCtx();
     saveSoon();
-    if (!reply.error && !reply.stopped && !confirmInfo) speak(reply.content);
-    if (state.settings.autoMemory && !conv.temp) setTimeout(refreshMemory, 1200);   // 背景抽取完再更新面板
-    if (state.call && !reply.error && !confirmInfo) showCaption(reply.content);
+    if (fallback) {}
+    else if (!reply.error && !reply.stopped && !confirmInfo) { if (state.call) callSay(reply.content); else speak(reply.content); }
+    else if (state.call) { state.stage?.setState("idle"); caption("reply", reply.error ? "" : reply.content); }
+    if (state.settings.autoMemory && !conv.temp) setTimeout(refreshMemory, 1200);
   }
-  if (confirmInfo) await askConfirm(confirmInfo, text);
+  if (fallback) opts.onFallback?.();
+  else if (confirmInfo && !isEvent) await askConfirm(confirmInfo, text);
 }
 async function askConfirm(info, text) {
   const remote = (state.info?.models || []).some((m) => m.kind === "remote");
@@ -820,7 +1053,12 @@ function setSending(on, thinking = false) {
   applyLook();
 }
 $("send").addEventListener("click", () => (state.sending ? state.abort?.abort() : send()));
-$("input").addEventListener("input", () => autosize($("input")));
+$("input").addEventListener("input", () => { autosize($("input")); slashMenu(); });
+$("slashMenu").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-slash]");
+  if (!b) return;
+  $("input").value = "/" + b.dataset.slash + (b.dataset.slash === "help" ? "" : " "); $("slashMenu").hidden = true; $("input").focus(); autosize($("input"));
+});
 function enterHandler(e, fn) {
   if (e.key !== "Enter" || e.isComposing) return;
   const wantSend = state.settings.enterSend ? !e.shiftKey : (e.ctrlKey || e.metaKey);
@@ -828,7 +1066,6 @@ function enterHandler(e, fn) {
 }
 $("input").addEventListener("keydown", (e) => enterHandler(e, () => send()));
 
-// ---------------------------------------------------------------- 上下文圓環
 const CIRC = 2 * Math.PI * 9;
 function ctxNumbers(conv) {
   const c = conv?.ctx;
@@ -836,7 +1073,6 @@ function ctxNumbers(conv) {
   const sys = c.parts?.system ?? 0, mem = c.parts?.memory ?? 0;
   return { used: c.used, max: c.max, sys, mem, chat: Math.max(0, c.used - sys - mem), parts: !!c.parts };
 }
-// 圓環一段一種顏色：rows = [[名稱, token 數, 顏色], …]，照順序接起來（圓環從正上方開始，順時針）
 function ringSvg(rows, max) {
   let at = 0;
   return '<circle cx="12" cy="12" r="9" class="ring-bg"/>' + rows.filter(([, v]) => v > 0).map(([, v, color]) => {
@@ -862,10 +1098,101 @@ function renderCtx() {
   $("ctxBtn").setAttribute("aria-label", `上下文用量 ${n.used} / ${n.max} token`);
   if (!$("ctxPop").hidden) renderCtxPop();
 }
+const WEBUI_DEFAULT_CTX = 8192;
+const CTX_MIN = 512, CTX_STEP = 256, CTX_TICKS = 1000;
+const COMPACT_DEFAULT = 75, COMPACT_MIN = 10, COMPACT_MAX = 95, COMPACT_STEP = 5;
+const tokNum = (n) => (n ? Number(n).toLocaleString() : "?");
+function ctxLimits(conv) {
+  const mi = modelInfo(convModel(conv)) || (state.info?.models || [])[0] || {};
+  const top = Number(mi.ctx_max || mi.ctx || conv?.ctx?.max) || 0, def = mi.kind === "remote" ? Number(mi.ctx) || top : Math.min(WEBUI_DEFAULT_CTX, top || WEBUI_DEFAULT_CTX);
+  return { top, def: top ? Math.min(def, top) : def };
+}
+function ctxWanted(conv) {
+  const want = state.settings.ctx || 0, { top } = ctxLimits(conv);
+  return want && top ? Math.max(Math.min(want, top), Math.min(CTX_MIN, top)) : want;
+}
+function ctxEffective(conv) { return ctxWanted(conv) || ctxLimits(conv).def; }
+function ctxTick(n, top) {
+  return top > CTX_MIN ? Math.round(Math.log(Math.max(n, CTX_MIN) / CTX_MIN) / Math.log(top / CTX_MIN) * CTX_TICKS) : CTX_TICKS;
+}
+function ctxFromTick(tick, top) {
+  if (top <= CTX_MIN) return top;
+  const n = Math.round(CTX_MIN * Math.pow(top / CTX_MIN, tick / CTX_TICKS) / CTX_STEP) * CTX_STEP;
+  return Math.min(top, Math.max(CTX_MIN, n));
+}
+function compactPctValid(p) {
+  return Number.isFinite(p) && p >= COMPACT_MIN && p <= COMPACT_MAX ? Math.round(p / COMPACT_STEP) * COMPACT_STEP : 0;
+}
+function compactPctNow() { return state.settings.compactPct || COMPACT_DEFAULT; }
+function compactTokens(conv) {
+  const s = state.settings;
+  return s.compactOff ? -1 : s.compactPct ? Math.round(ctxEffective(conv) * s.compactPct / 100) : 0;
+}
+function setCompactTokens(tokens, conv) {
+  const s = state.settings, ctx = ctxEffective(conv);
+  s.compactOff = tokens < 0;
+  if (tokens > 0 && ctx) s.compactPct = compactPctValid(Math.min(COMPACT_MAX, Math.max(COMPACT_MIN, Math.round(tokens / ctx * 100 / COMPACT_STEP) * COMPACT_STEP)));
+  else if (!tokens) s.compactPct = 0;
+}
+function ctxLabel(conv) {
+  return `${tokNum(ctxEffective(conv))} token${state.settings.ctx ? "" : "（預設）"}`;
+}
+function compactLabel(conv) {
+  const s = state.settings, pct = compactPctNow(), ctx = ctxEffective(conv);
+  if (s.compactOff) return "關";
+  return `${pct}%${ctx ? `（約 ${tokNum(Math.round(ctx * pct / 100))} token）` : ""}${s.compactPct ? "" : "・預設"}`;
+}
+function ctxSlider(conv) {
+  const { top, def } = ctxLimits(conv);
+  if (!top) return `<div class="field">上下文長度<span class="hint">連上模型之後才能調整。</span></div>`;
+  return `<div class="field ctx-field"><label class="slider"><span class="h"><span>上下文長度</span><b data-ctxval>${ctxLabel(conv)}</b></span>
+      <input type="range" min="0" max="${CTX_TICKS}" step="1" value="${ctxTick(ctxEffective(conv), top)}" data-ctxslider aria-label="上下文長度" ${top <= CTX_MIN ? "disabled" : ""}></label>
+    <span class="hint">${tokNum(Math.min(CTX_MIN, top))}～${tokNum(top)} token（這個模型的上限）；預設 ${tokNum(def)}。越長越佔記憶體，離訓練長度越遠效果越差；改了之後，下一則訊息會用新的長度重新載入模型。</span>
+    ${state.settings.ctx ? `<button class="btn soft" data-ctxdefault>改回預設</button>` : ""}</div>`;
+}
+function compactSlider(conv) {
+  const s = state.settings;
+  return `<div class="field ctx-field"><div class="row"><span class="lbl"><span>自動壓縮上下文</span><span class="hint">用量超過上下文長度的這個比例時，把較早的對話整理成摘要（原文角色仍然可以回想）</span></span>
+      <button class="sw" role="switch" aria-checked="${!s.compactOff}" aria-label="自動壓縮上下文" data-compacton></button></div>
+    <label class="slider"><span class="h"><span>壓縮門檻</span><b data-compactval>${compactLabel(conv)}</b></span>
+      <input type="range" min="${COMPACT_MIN}" max="${COMPACT_MAX}" step="${COMPACT_STEP}" value="${compactPctNow()}" data-compactslider aria-label="壓縮門檻（上下文長度的百分比）" ${s.compactOff ? "disabled" : ""}></label>
+    ${s.compactPct && !s.compactOff ? `<button class="btn soft" data-compactdefault>改回預設（${COMPACT_DEFAULT}%）</button>` : ""}</div>`;
+}
+function ctxSliderInput(t, root, conv) {
+  if ("ctxslider" in t.dataset) {
+    const { top } = ctxLimits(conv);
+    state.settings.ctx = ctxFromTick(Number(t.value), top);
+    root.querySelector("[data-ctxval]").textContent = ctxLabel(conv);
+    const cv = root.querySelector("[data-compactval]");
+    if (cv) cv.textContent = compactLabel(conv);
+  } else if ("compactslider" in t.dataset) {
+    state.settings.compactPct = compactPctValid(Number(t.value));
+    root.querySelector("[data-compactval]").textContent = compactLabel(conv);
+  } else return false;
+  saveSoon();
+  return true;
+}
+function ctxSliderClick(t) {
+  const s = state.settings;
+  if (t.closest("[data-ctxdefault]")) s.ctx = 0;
+  else if (t.closest("[data-compacton]")) s.compactOff = !s.compactOff;
+  else if (t.closest("[data-compactdefault]")) s.compactPct = 0;
+  else return false;
+  saveSoon();
+  return true;
+}
+function ctxQuick(conv, n) {
+  const s = state.settings;
+  return `<div class="ctx-quick"><b>快速設定</b>
+    <label class="slider"><span class="h"><span>保留最近幾輪對話</span><b data-qval="turns">${s.turns} 輪</b></span><input type="range" min="1" max="40" step="1" value="${s.turns}" data-qturns aria-label="保留最近幾輪對話"></label>
+    ${ctxSlider(conv)}
+    ${compactSlider(conv)}
+    <button class="btn soft" data-qcompact${n && !state.sending ? "" : " disabled"}>立即壓縮這段對話</button></div>`;
+}
 function renderCtxPop() {
   const conv = activeConv(), n = ctxNumbers(conv);
   if (!n) {
-    $("ctxPop").innerHTML = `<b>上下文用量</b><p class="ctx-note" style="margin-top:8px">送出訊息（或模型載入）後就會顯示這段對話用了多少上下文。</p>`;
+    $("ctxPop").innerHTML = `<b>上下文用量</b><p class="ctx-note" style="margin-top:8px">送出訊息（或模型載入）後就會顯示這段對話用了多少上下文。</p><hr>${ctxQuick(conv, n)}`;
     return;
   }
   const f = n.used / n.max, rows = ctxRows(conv);
@@ -873,10 +1200,25 @@ function renderCtxPop() {
     <div><b>上下文已用 ${Math.round(f * 100)}%</b><div class="hint">${n.used} / ${n.max} token</div></div></div>
     <div class="ctx-rows">${rows.map(([l, v, c]) => `<div><i style="background:${c}"></i><span>${esc(l)}</span><b>${v}</b></div>`).join("")}
       <div><i style="background:var(--line)"></i><span>還沒用到</span><b>${Math.max(0, n.max - n.used)}</b></div></div>
-    <hr><p class="ctx-note">只送最近 ${state.settings.turns} 輪對話；滿了會只留最近一句重新開始。可以在 設定 › 模型與生成 調整。</p>`;
+    <hr>${ctxQuick(conv, n)}`;
 }
 $("ctxBtn").addEventListener("click", (e) => { e.stopPropagation(); togglePop("ctxPop", "ctxBtn", renderCtxPop); });
-function queueCtx() {   // 換角色卡、記憶、模型時重新估算（模型還沒載入就不算）
+$("ctxPop").addEventListener("input", (e) => {
+  if (ctxSliderInput(e.target, $("ctxPop"), activeConv())) return;
+  if (!("qturns" in e.target.dataset)) return;
+  state.settings.turns = Number(e.target.value);
+  $("ctxPop").querySelector('[data-qval="turns"]').textContent = `${e.target.value} 輪`;
+  saveSoon(); queueCtx();
+});
+$("ctxPop").addEventListener("change", (e) => {
+  if ("ctxslider" in e.target.dataset) { renderCtxPop(); toast("下一則訊息會用新的上下文長度重新載入模型"); }
+});
+$("ctxPop").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (ctxSliderClick(e.target)) { renderCtxPop(); return; }
+  if (e.target.closest("[data-qcompact]")) { closePops(); send("/compact"); }
+});
+function queueCtx() {
   clearTimeout(state.ctxTimer);
   state.ctxTimer = setTimeout(async () => {
     const conv = activeConv();
@@ -887,11 +1229,10 @@ function queueCtx() {   // 換角色卡、記憶、模型時重新估算（模�
       const j = await r.json();
       conv.ctx = { used: j.total, max: j.max, parts: { system: j.system, memory: j.memory } };
       renderCtx();
-    } catch { /* 伺服器沒回應 */ }
+    } catch {}
   }, 400);
 }
 
-// ---------------------------------------------------------------- 模型選單
 function renderChip() {
   const conv = activeConv();
   const name = convModel(conv);
@@ -900,9 +1241,16 @@ function renderChip() {
   $("chipThink").hidden = !on;
   $("chipEffort").textContent = EFFORT_LABEL[convEffort(conv)];
 }
-function devShort(d) { return d.id === "auto" ? "自動" : d.id === "cpu" ? "CPU" : d.id.replace("cuda:", "GPU "); }
+function devShort(d) {
+  if (d.id === "auto" || d.id === "cpu") return d.id === "auto" ? "自動" : "CPU";
+  const name = String(d.label || "").split(" · ").slice(1).join(" · ").replace(/\((R|TM)\)/gi, "").replace(/\s+with\s.*$/i, "")
+    .replace(/\b(NVIDIA|GeForce|Intel|AMD|Corporation|Graphics)\b/gi, "").replace(/\s+/g, " ").trim();
+  return (name || d.id.replace("cuda:", "GPU ")) + (d.integrated ? " 內顯" : "");
+}
+const isRemote = (m) => m?.kind === "remote";
+function mpWhere(cur) { return state.mpWhere || (isRemote(modelInfo(cur)) ? "server" : "local"); }
 async function refreshDevices() {
-  try { const j = await (await fetch("/api/devices")).json(); if (state.info) { state.info.devices = j.devices; if (j.loaded) state.info.device = j.loaded; } } catch { /* 伺服器沒回應 */ }
+  try { const j = await (await fetch("/api/devices")).json(); if (state.info) { state.info.devices = j.devices; if (j.loaded) state.info.device = j.loaded; } } catch {}
 }
 function renderModelPop() {
   const conv = activeConv();
@@ -911,22 +1259,24 @@ function renderModelPop() {
   const on = convThink(conv);
   const effort = convEffort(conv);
   const eff = state.info?.efforts || {};
-  const models = state.info?.models || [];
+  const where = mpWhere(cur);
+  const models = (state.info?.models || []).filter((m) => isRemote(m) === (where === "server"));
   const rowOf = (m) => {
     const remote = m.kind === "remote";
-    const tag = remote ? '<span class="pill gray">遠端</span>' : modelLabel(m.name) === m.name.replace(/-r\d+$/, "") && /-r\d+$/.test(m.name) ? '<span class="pill pink">最新</span>' : /-Base$/.test(m.name) ? '<span class="pill gray">未微調</span>' : "";
-    // 只顯示名稱（說明放在滑鼠提示）：上面最多 4 個，其餘收在「更多模型」
+    const tag = remote ? '<span class="pill gray">遠端</span>' : OFFICIAL_MODEL.test(m.name) ? '<span class="pill pink">正式版</span>' : /-Base$/.test(m.name) ? '<span class="pill gray">未微調</span>' : "";
     return `<button class="mp-row slim${m.name === cur ? " on" : ""}" role="radio" aria-checked="${m.name === cur}" data-model="${esc(m.name)}" title="${esc(m.note || "")}">
       <span class="t"><span><b>${esc(modelLabel(m.name))}</b>${tag}</span></span>${icon("check", "chk")}</button>`;
   };
   const TOP = 4;
   let top = models.slice(0, TOP);
   const curM = models.find((m) => m.name === cur);
-  if (curM && !top.includes(curM)) top = [...top.slice(0, TOP - 1), curM];      // 正在用的模型一定在上面
+  if (curM && !top.includes(curM)) top = [...top.slice(0, TOP - 1), curM];
   const more = models.filter((m) => !top.includes(m));
-  const rows = top.map(rowOf).join("") + (more.length
-    ? `<button class="mp-row slim mp-more" data-mp="more" aria-expanded="${!!state.moreModels}"><span class="t"><span><b>更多模型</b><span class="seg-hint">${more.length} 個</span></span></span>${icon(state.moreModels ? "down" : "right", "s15")}</button>`
-      + (state.moreModels ? `<div class="mp-morelist">${more.map(rowOf).join("")}</div>` : "") : "");
+  const drill = state.moreModels && more.length && !flyRoom();
+  const moreRow = more.length ? `<button class="mp-row slim mp-more${state.moreModels ? " open" : ""}" data-mp="more" aria-expanded="${!!state.moreModels}" aria-haspopup="true"><span class="t"><span><b>更多模型</b><span class="seg-hint">${more.length} 個</span></span></span>${icon("right", "s15")}</button>` : "";
+  const rows = drill
+    ? `<button class="mp-row slim mp-back" data-mp="more">${icon("back", "s15")}<span class="t"><span><b>更多模型</b><span class="seg-hint">${more.length} 個</span></span></span></button><div class="mp-drill">${more.map(rowOf).join("")}</div>`
+    : top.map(rowOf).join("") + moreRow;
   const curInfo = modelInfo(cur);
   const devs = state.info?.devices || [];
   const sel = devs.find((d) => d.id === state.settings.device) || devs[0];
@@ -934,28 +1284,47 @@ function renderModelPop() {
     ? `<div class="mp-effort mp-dev"><div class="h"><b>推理裝置</b><span class="seg-hint">在遠端伺服器「${esc(curInfo.server)}」上執行</span></div></div>`
     : `<div class="mp-effort mp-dev"><div class="h"><b>推理裝置</b><span class="seg-hint">${esc(sel ? sel.label + (sel.hint ? "：" + sel.hint : "") : "")}</span></div>
         <div class="segs" role="radiogroup" aria-label="推理裝置">${devs.map((d) => `<button class="${d.id === (sel && sel.id) ? "on" : ""}" role="radio" aria-checked="${d.id === (sel && sel.id)}" data-device="${esc(d.id)}" title="${esc(d.label + (d.hint ? "：" + d.hint : ""))}">${esc(devShort(d))}</button>`).join("")}</div></div>`;
-  $("modelPop").innerHTML = `<div class="mp-head"><b>模型</b><span>${esc(state.info?.device || "還沒載入")}</span></div>
-    <div class="mp-list" role="radiogroup" aria-label="模型">${rows || '<span class="hint" style="padding:8px 12px">沒有模型：到 設定 › 推理裝置與遠端 新增伺服器</span>'}</div>
+  const whereSeg = `<span class="mp-where" role="radiogroup" aria-label="本機或遠端">${[["local", "本機"], ["server", "遠端"]].map(([k, l]) =>
+    `<button class="${where === k ? "on" : ""}" role="radio" aria-checked="${where === k}" data-where="${k}" title="${k === "local" ? "在這台電腦上推理" : "用設定好的遠端伺服器推理"}">${l}</button>`).join("")}</span>`;
+  const empty = where === "server" ? "還沒有遠端伺服器的模型：到 設定 › 推理裝置與遠端 新增伺服器" : "這台電腦上沒有模型（models/NSLM-2-*）";
+  $("modelPop").innerHTML = `<div class="mp-head"><b>模型</b>${whereSeg}</div>
+    <div class="mp-list" role="radiogroup" aria-label="模型">${rows || `<span class="hint" style="padding:8px 12px">${empty}</span>`}</div>
     <div class="mp-sep"></div>
     <div class="mp-sec">
       ${devSec}
       <div class="mp-effort${avail ? "" : " off"}"><div class="h"><b>推理強度</b><span class="seg-hint">${avail ? "" : "這個模型沒有思考模式"}</span></div>
-        <div class="segs" role="radiogroup" aria-label="推理強度">${effortSegs(on ? effort : "off", "data-effort")}</div>
+        ${effortSlider(on ? effort : "off", "data-effort")}
         <div class="seg-hint" style="margin-top:8px">${esc(on ? effortHint(cur, effort) : "不思考，直接回答（最快）")}</div></div>
     </div>
     <button class="mp-link" data-mp="devices">${icon("gear", "s17")}<span>推理裝置與遠端伺服器</span>${icon("right", "s15")}</button>
     <button class="mp-link" data-mp="settings">${icon("sliders", "s17")}<span>生成參數：溫度 ${state.settings.gen.temperature} · top_p ${state.settings.gen.top_p} · 長度 ${state.settings.gen.max_new_tokens}</span>${icon("right", "s15")}</button>`;
+  renderModelFly(more, rowOf, drill);
+}
+const FLY_W = 260;
+const flyRoom = () => !$("modelPop").hidden && $("modelPop").getBoundingClientRect().left > FLY_W + 14;
+function renderModelFly(more, rowOf, drill) {
+  const fly = $("modelMore");
+  if (!state.moreModels || drill || !more.length || $("modelPop").hidden) { fly.hidden = true; return; }
+  fly.innerHTML = `<div class="mp-head"><b>更多模型</b><span>${more.length} 個</span></div>
+    <div class="mp-list" role="radiogroup" aria-label="更多模型">${more.map(rowOf).join("")}</div>`;
+  fly.hidden = false;
+  const pop = $("modelPop").getBoundingClientRect(), row = $("modelPop").querySelector('[data-mp="more"]')?.getBoundingClientRect() || pop;
+  fly.style.left = Math.max(8, pop.left - fly.offsetWidth - 6) + "px";
+  fly.style.top = Math.max(8, Math.min(row.top - 8, innerHeight - fly.offsetHeight - 8)) + "px";
 }
 $("modelChip").addEventListener("click", (e) => {
   e.stopPropagation();
+  state.moreModels = false;
+  state.mpWhere = null;
   togglePop("modelPop", "modelChip", renderModelPop);
-  if (!$("modelPop").hidden) refreshDevices().then(() => { if (!$("modelPop").hidden) renderModelPop(); });   // 顯示目前剩多少顯存
+  if ($("modelPop").hidden) $("modelMore").hidden = true;
+  if (!$("modelPop").hidden) refreshDevices().then(() => { if (!$("modelPop").hidden) renderModelPop(); });
 });
-$("modelPop").addEventListener("click", (e) => {
+function onModelPop(e) {
   e.stopPropagation();
   const conv = activeConv() || newConv();
   const m = e.target.closest("[data-model]");
-  if (m) { conv.model = m.dataset.model; state.settings.model = m.dataset.model; queueCtx(); }
+  if (m) { state.moreModels = false; conv.model = m.dataset.model; state.settings.model = m.dataset.model; queueCtx(); }
   const ef = e.target.closest("[data-effort]");
   if (ef) {
     const k = ef.dataset.effort;
@@ -965,14 +1334,17 @@ $("modelPop").addEventListener("click", (e) => {
   }
   const dv = e.target.closest("[data-device]");
   if (dv) { state.settings.device = dv.dataset.device; toast(`本機模型改用 ${dv.title || dv.textContent}（下一則訊息生效）`); }
+  const wh = e.target.closest("[data-where]");
+  if (wh) { state.mpWhere = wh.dataset.where; state.moreModels = false; renderModelPop(); return; }
   const act = e.target.closest("[data-mp]")?.dataset.mp;
   if (act === "more") { state.moreModels = !state.moreModels; renderModelPop(); return; }
   if (act === "settings") { closePops(); openSettings("model"); return; }
   if (act === "devices") { closePops(); openSettings("devices"); return; }
   saveSoon(); renderModelPop(); renderChip();
-});
+}
+$("modelPop").addEventListener("click", onModelPop);
+$("modelMore").addEventListener("click", onModelPop);
 
-// ---------------------------------------------------------------- 附加檔案、預留功能
 $("attachBtn").addEventListener("click", (e) => { e.stopPropagation(); togglePop("attachMenu", "attachBtn"); });
 document.addEventListener("click", (e) => {
   const r = e.target.closest("[data-reserved]");
@@ -980,12 +1352,10 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".pop")) closePops();
 });
 
-// ---------------------------------------------------------------- 側欄
 function toggleSide() {
   if (matchMedia("(max-width: 820px)").matches) { $("app").classList.toggle("side-open"); return; }
   state.settings.sideOpen = !state.settings.sideOpen; saveSoon(); applyLook();
 }
-// 寬螢幕收合後側欄剩一排圖示（像 Gemini）：LOGO＝展開，搜尋＝展開並把游標放進搜尋框
 const railMode = () => !state.settings.sideOpen && !matchMedia("(max-width: 820px)").matches;
 function openSearch() { if (railMode()) toggleSide(); $("search").focus(); }
 $("sideLogo").addEventListener("click", () => { if (railMode()) toggleSide(); });
@@ -1010,21 +1380,21 @@ $("tempChat").addEventListener("click", () => {
   renderAll(); $("input").focus(); $("app").classList.remove("side-open");
 });
 
-// ---------------------------------------------------------------- 設定
 const SECTIONS = [
   ["使用者設定", [["profile", "我的個人資料"], ["look", "外觀"], ["voice", "語音與視訊"], ["keys", "輸入與快捷鍵"], ["lang", "語言與時間"]]],
-  ["模型", [["model", "模型與生成"], ["devices", "推理裝置與遠端"], ["cards", "角色卡"], ["memory", "記憶"], ["tools", "工具"]]],
+  ["模型", [["model", "模型與生成"], ["devices", "推理裝置與遠端"], ["downloads", "模型下載"], ["cards", "角色卡"], ["memory", "記憶"], ["tools", "工具與權限"], ["reminders", "提醒與排程"]]],
   ["進階", [["safety", "內容與安全"], ["data", "資料與隱私"], ["about", "關於與狀態"]]],
 ];
-const SET_ICONS = { profile: "user", look: "image", voice: "mic", keys: "edit", lang: "chat", model: "bulb", devices: "bolt", cards: "file", memory: "temp",
-  tools: "sliders", safety: "shield", data: "copy", about: "gear" };
+const SET_ICONS = { profile: "user", look: "image", voice: "mic", keys: "edit", lang: "chat", model: "bulb", devices: "bolt", downloads: "down", cards: "file", memory: "temp",
+  tools: "sliders", reminders: "bell", safety: "shield", data: "copy", about: "gear" };
 const TITLES = Object.fromEntries(SECTIONS.flatMap(([, items]) => items));
 function openSettings(page) {
   if (page) state.page = page;
   if (state.page === "devices") refreshDevices().then(() => { if (!$("settings").hidden && state.page === "devices") renderSettings(); });
+  if (state.page === "downloads") loadDownloads();
   state.adultAsk = false;
   closePops();
-  $("app").classList.remove("profile-force");      // 手機：從角色資料面板按「編輯角色卡」進來時把面板收掉
+  $("app").classList.remove("profile-force");
   $("settings").hidden = false;
   renderSettings();
 }
@@ -1032,13 +1402,83 @@ function closeSettings() { $("settings").hidden = true; applyLook(); renderAll()
 $("openSettings").addEventListener("click", () => openSettings());
 $("closeSettings").addEventListener("click", closeSettings);
 const sw = (key, on, extra = "") => `<button class="sw ${extra}" role="switch" aria-checked="${!!on}" data-toggle="${key}"></button>`;
+async function loadTools() {
+  try { state.toolCatalog = await (await fetch("/api/tools?model=" + encodeURIComponent(convModel(activeConv()) || ""))).json(); } catch {}
+}
+const toolList = () => state.toolCatalog?.tools || [];
+const KNOWN_TOOLS = ["current_time", "calc", "remind_add", "remind_list", "remind_cancel", "device_status", "volume_set", "kb_search",
+  "web_search", "web_fetch", "mem_write", "mem_read", "mem_edit", "mem_delete"];
+const toolsOn = () => state.settings.toolsOn !== false;
+const enabledTools = () => (toolList().length ? toolList().map((t) => t.name) : KNOWN_TOOLS).filter((n) => !(state.settings.toolsOff || []).includes(n));
+const RULES = [["", "照模式"], ["allow", "允許"], ["ask", "先問"], ["deny", "不允許"]];
+const TOOL_NAME = { current_time: "現在時間", web_fetch: "讀網頁", mem_write: "寫記憶", mem_read: "讀記憶", mem_edit: "改記憶", mem_delete: "刪記憶" };
+const TOOL_GROUPS = [
+  ["web", "網路搜尋", ["web_search", "web_fetch"]],
+  ["kb", "知識庫", ["kb_search"]],
+  ["memory", "記憶", ["mem_write", "mem_read", "mem_edit", "mem_delete"]],
+  ["remind", "提醒", ["remind_add", "remind_list", "remind_cancel"]],
+  ["time", "時間", ["current_time", "now"]],
+  ["calc", "計算", ["calc"]],
+  ["device", "裝置", ["device_status", "volume_set", "flashlight_set"]],
+];
+function toolGroups() {
+  const list = toolList(), used = new Set(), out = [];
+  for (const [id, label, names] of TOOL_GROUPS) {
+    const tools = list.filter((t) => names.includes(t.name));
+    tools.forEach((t) => used.add(t.name));
+    if (tools.length) out.push({ id, label, tools });
+  }
+  for (const t of list) if (!used.has(t.name)) out.push({ id: t.name, label: TOOL_NAME[t.name] || t.label || t.name, tools: [t] });
+  return out;
+}
+const GROUP_NOTE = {
+  web: "開著時，查詢的關鍵詞會送到你設定的搜尋服務；沒有的話，電腦上用本機瀏覽器的無頭模式查 Google、Yahoo Japan，不行再用 DuckDuckGo、Bing；另外查維基百科；讀網頁只開對話裡出現過的網址。其他內容不會送出去。",
+};
+function toolGroupRow(g, off, rules, dim, extraNote) {
+  const names = g.tools.map((t) => t.name), key = esc(names.join(","));
+  const yellow = g.tools.some((t) => t.risk === "yellow");
+  const pills = `<span class="pill ${yellow ? "amber" : "green"}">${yellow ? "黃燈" : "綠燈"}</span>`
+    + (g.tools.some((t) => t.external) ? ' <span class="pill amber">會連網</span>' : "");
+  const ruleSet = new Set(names.map((n) => rules[n] || "")), rule = ruleSet.size === 1 ? [...ruleSet][0] : null;
+  const ruleLabel = rule === null ? "混合" : RULES.find(([k]) => k === rule)?.[1] || "照模式";
+  const hint = g.tools.map((t) => `<code>${esc(t.name)}</code> ${esc(t.desc || "")}`).join("<br>")
+    + (GROUP_NOTE[g.id] ? "<br>" + GROUP_NOTE[g.id] : "") + (extraNote || "");
+  return `<div class="row"${dim}><span class="lbl"><span>${esc(g.label)} ${pills}</span><span class="hint">${hint}</span></span>`
+    + `<span class="tool-row-right"><button class="btn ${rule ? "soft" : "ghost"} rule-btn" data-toolrule="${key}" title="這組工具的權限：點一下切換（照模式 → 允許 → 先問 → 不允許）">${ruleLabel}</button>`
+    + `<button class="sw" role="switch" aria-checked="${names.some((n) => !off.has(n))}" data-tooltoggle="${key}"></button></span></div>`;
+}
+
+function toolRows() {
+  const off = new Set(state.settings.toolsOff || []), rules = state.settings.toolRules || {};
+  if (!toolList().length) return '<span class="hint">正在讀取工具清單…</span>';
+  const dim = toolsOn() ? "" : ' style="opacity:.5"';
+  return toolGroups().map((g) => toolGroupRow(g, off, rules, dim, "")).join("");
+}
+const commandRows = () => (state.toolCatalog?.commands || []).map((c) =>
+  `<div class="kv"><span><code>/${esc(c.name)}</code>${c.aliases?.length ? "　/" + c.aliases.map(esc).join("、/") : ""}</span><span class="v" style="text-align:right">${esc(c.desc)}</span></div>`).join("");
+function slashMenu() {
+  const box = $("slashMenu"), v = $("input").value;
+  const m = /^\s*[\/／]([^\s]*)$/.exec(v);
+  const on = new Set(toolsOn() ? enabledTools() || [] : []);
+  const key = m ? m[1].toLowerCase() : "";
+  const hit = (name, aliases) => name.toLowerCase().startsWith(key) || (aliases || []).some((a) => a.startsWith(key));
+  const cmds = m ? (state.toolCatalog?.commands || []).filter((c) => hit(c.name, c.aliases)) : [];
+  const items = m ? toolList().filter((t) => on.has(t.name) && hit(t.name, t.aliases)) : [];
+  if (!m || (!items.length && !cmds.length && !"help".startsWith(key))) { box.hidden = true; return; }
+  const item = (name, desc, tail) => `<button class="menu-item" role="menuitem" data-slash="${esc(name)}"><span><b>/${esc(name)}</b>　${esc(desc || "")}</span><em>${esc(tail || "")}</em></button>`;
+  box.innerHTML = cmds.map((c) => item(c.name, c.desc, "指令")).join("")
+    + items.map((t) => item(t.name, t.desc, t.usage.replace("/" + t.name, "").trim())).join("")
+    + ("help".startsWith(key) ? item("help", "列出所有指令", "") : "");
+  box.hidden = false;
+}
 const row = (label, hint, right) => `<div class="row"><span class="lbl"><span>${label}</span>${hint ? `<span class="hint">${hint}</span>` : ""}</span>${right}</div>`;
 function renderSettings() {
   const s = state.settings;
   const q = ($("setSearch").value || "").trim();
   $("setTitle").textContent = TITLES[state.page];
   $("setMeName").textContent = s.nickname || "你";
-  $("setMeAv").textContent = (s.nickname || "你").slice(0, 1);
+  $("setMeAv").textContent = myInitial();
+  paintMe($("setMeAv"));
   $("setNav").innerHTML = SECTIONS.map(([cap, items]) => {
     const shown = items.filter(([, label]) => !q || label.includes(q));
     return shown.length ? `<div class="set-cap">${cap}</div>` + shown.map(([id, label]) =>
@@ -1048,11 +1488,14 @@ function renderSettings() {
   const mobileNav = `<select class="sel set-mobile-nav" data-pagesel aria-label="設定分類">${SECTIONS.flatMap(([, it]) => it).map(([id, l]) => `<option value="${id}"${id === state.page ? " selected" : ""}>${l}</option>`).join("")}</select>`;
   $("setContent").innerHTML = mobileNav + (PAGES[state.page] || (() => ""))(s);
   for (const av of $("setContent").querySelectorAll("[data-av]")) paintAvatar(av, cardById(av.dataset.av) || NONE_CARD);
+  if ($("profileAv")) paintMe($("profileAv"));
 }
 const PAGES = {
   profile: (s) => `<div class="card">
       <label class="field">你的暱稱<input data-input="nickname" value="${esc(s.nickname)}" maxlength="24" placeholder="例如：小晴"><span class="hint">角色會用這個名字記得你；角色怎麼稱呼你（例如「主人」）寫在角色卡裡。</span></label>
-      ${row("頭像", "顯示在訊息旁邊", '<span class="pill amber">預留</span>')}
+      <div class="row"><span class="lbl"><span>頭像</span><span class="hint">顯示在你的訊息旁邊；會裁成正方形、縮小後存在這個瀏覽器。</span></span>
+        <span class="tool-row-right"><span class="av" id="profileAv" style="width:48px;height:48px">${esc(myInitial())}</span>
+        <button class="btn soft" data-avatar="pick">${s.avatar ? "換一張" : "上傳圖片"}</button>${s.avatar ? '<button class="btn ghost" data-avatar="clear">移除</button>' : ""}</span></div>
       <div><span>名字顏色</span><div class="chips" style="margin-top:8px">${Object.entries(NAME_COLORS).map(([n, c]) => `<button class="${s.nameColor === n ? "on" : ""}" data-namecolor="${n}"><span style="color:${c}">●</span> ${n}</button>`).join("")}</div></div>
     </div>`,
   look: (s) => {
@@ -1074,29 +1517,43 @@ const PAGES = {
     </div>`;
   },
   voice: (s) => {
-    const o = s.stageOpt;
-    const opts = {
-      live2d: [["Live2D 模型", o.live2dModel], ["待機動作", o.idle], ["嘴型同步", o.lipsync ? "開" : "關"]],
-      "3d": [["3D 模型", o.model3d], ["光照", { none: "無光照", glsl: "GLSL 光照", holo: "全息投影" }[o.light]], ["地面網格", o.grid ? "開" : "關"], ["預設動作", o.action]],
-      avatar: [["頭像", "角色卡頭像"], ["說話音量波形", "開"]],
-    }[s.stage];
-    return `<div class="card"><div class="grid2">
-        <label class="field">輸入裝置<select class="sel" disabled><option>預設麥克風</option></select></label>
-        <label class="field">輸出裝置<select class="sel" disabled><option>預設喇叭</option></select></label></div>
-      <span class="hint">語音辨識（Whisper）接上後才會用到麥克風；目前通話時可以用打字。</span></div>
-    <div class="card"><b>通話舞台</b>
-      <div><span>舞台模式</span><span class="hint">　低效能模式開啟時先用頭像</span>
-        <div class="segs dark neutral">${[["live2d", "Live2D"], ["3d", "3D 模型"], ["avatar", "頭像"]].map(([id, l]) => `<button class="${s.stage === id ? "on" : ""}" data-stage="${id}">${l}</button>`).join("")}</div></div>
-      ${s.stage === "3d" ? `<div><span>光照</span><div class="segs dark neutral">${[["none", "無光照"], ["glsl", "GLSL 光照"], ["holo", "全息投影"]].map(([id, l]) => `<button class="${o.light === id ? "on" : ""}" data-light="${id}">${l}</button>`).join("")}</div></div>
-        ${row("地面網格", "", sw("stageOpt.grid", o.grid))}` : ""}
-      ${s.stage === "live2d" ? row("嘴型同步", "語音合成接上後依音量開合", sw("stageOpt.lipsync", o.lipsync)) : ""}
-      ${opts.filter(([l]) => !["光照", "地面網格", "嘴型同步"].includes(l)).map(([l, v]) => `<div class="kv"><span>${l}</span><span class="v">${esc(v)}</span></div>`).join("")}
-      <span class="hint">Live2D／3D 模型檔還沒放進來；放進來之前舞台會顯示頭像。</span>
-    </div>
+    const seg = (list, cur, attr, label) => `<div class="segs dark neutral" style="margin-top:8px" role="radiogroup" aria-label="${label}">${list.map(([id, l]) => `<button class="${cur === id ? "on" : ""}" role="radio" aria-checked="${cur === id}" ${attr}="${id}">${l}</button>`).join("")}</div>`;
+    const L = s.look3d;
+    return `<div class="card"><b>通話舞台</b>
+      <div><span>舞台模式</span><span class="hint">　視訊通話用；語音通話用頭像。這個角色沒有那種模型時改用頭像</span>
+        ${seg([["live2d", "Live2D"], ["3d", "3D 模型"], ["avatar", "頭像"]], s.stage, "data-stage", "舞台模式")}</div>
+      <span class="hint">模型檔從 apps/nslm-app/stage-assets/ 讀（用 apps/nslm-app/scripts/stage-assets.mjs 準備）；沒有的話舞台用頭像。</span></div>
+    <div class="card"><b>3D 的外觀</b>
+      <div><span>場景</span>${seg([["room", "房間"], ["plain", "純背景"]], L.scene, "data-look-scene", "場景")}
+        <span class="hint" style="display:block;margin-top:8px">房間：她站在房間裡、鏡頭前面等你說話；放著一段時間沒有動靜才自己去做事，你一打字她就收好手邊的事走回來再回話。拖曳轉鏡頭、滾輪縮放。</span></div>
+      <div><span>房間的時間</span>${seg(LOOK_TIMES, L.time, "data-look-time", "房間的時間")}
+        <span class="hint" style="display:block;margin-top:8px">自動：光照與窗外跟著現在的時間變（白天、黃昏、夜晚開燈）。固定一個時段就一直是那樣；深夜她會去睡。</span></div>
+      <div><span>放著多久後她自己去做事</span>${seg([[1, "1 分鐘"], [3, "3 分鐘"], [5, "5 分鐘"], [10, "10 分鐘"], [0, "不要"]], s.stageIdle, "data-stage-idle", "閒置時間")}</div>
+      <div><span>畫質</span>${seg(LOOK_QUALITY, L.quality, "data-look-quality", "畫質")}
+        <span class="hint" style="display:block;margin-top:8px">${qualityHint(L.quality, state.stage?.runtime)}</span></div>
+      <div><span>光影</span>${seg([["toon", "卡通"], ["flat", "無光影"]], L.shade, "data-look-shade", "光影")}</div>
+      <div><span>輪廓線</span>${seg([["hair", "全部"], ["silhouette", "頭髮不畫"], ["off", "關"]], L.lines, "data-look-lines", "輪廓線")}
+        <span class="hint">人物是實色的外框（外緣、下巴、手臂、頭髮蓋在臉上的地方）；家具的線畫在邊上。極低畫質不畫線，低畫質只畫她的。</span></div>
+      <label class="slider"><span class="h"><span>線條粗細</span><b data-val="look.width">${lookLabel("width", L.width)}</b></span><input type="range" min="${LINE_PX[0]}" max="${LINE_PX[1]}" step="0.1" value="${L.width}" data-look="width" ${L.lines !== "off" ? "" : "disabled"}>
+        <span class="hint">她離鏡頭兩公尺時線有幾個像素寬；靠近稍粗、離遠稍細，家具的線跟著變。</span></label>
+      <div><span>線條顏色</span><div class="chips" style="margin-top:8px">${[["#4a0c22", "酒紅"], ["#4a2f25", "深棕"], ["#3b2a5a", "深紫"], ["#17161a", "墨黑"]].map(([c, l]) => `<button class="${L.color === c ? "on" : ""}" data-look-color="${c}"><span style="color:${c}">●</span> ${l}</button>`).join("")}</div></div></div>
     <div class="card"><b>通話</b>
-      <div class="kv"><span>語音辨識</span><span class="pill amber">預留：Whisper</span></div>
-      <div class="kv"><span>語音合成（朗讀回覆）</span><span class="v">先用瀏覽器內建語音</span></div>
-      <div class="kv"><span>攝影機</span><span class="pill amber">預留：視覺模型推出後</span></div></div>`;
+      <div class="kv"><span>語音合成（朗讀回覆）</span><span class="v">瀏覽器內建語音（通話下方的喇叭按鈕開關）</span></div>
+      <div class="kv"><span>語音辨識</span><span class="pill amber">還沒接上：通話時用打字</span></div></div>`;
+  },
+  reminders: () => {
+    const items = [...(state.rem.store.items || [])].sort((a, b) => (a.when < b.when ? -1 : a.when > b.when ? 1 : 0));
+    const form = state.rem.form || (state.rem.form = remFormDefault());
+    return `<div class="card"><b>提醒</b>
+      <p class="desc">時間到了角色會提醒你：通話中她會開口說，對話裡也會留一則。開啟 設定 › 工具 的工具模式後，學過提醒工具的模型也能在聊天裡自己幫你設、取消，時間到了由她用自己的話提醒（清單是同一份，存在這台電腦的 webui/cache/reminders.json）。</p>
+      ${items.length ? items.map((r) => `<div class="list-row"><span class="grow"><b>${esc(r.text)}</b><span class="hint" style="display:block">${esc(remLine(r))}</span></span>
+        <button class="ib sm" data-remedit="${esc(r.id)}" title="修改" aria-label="修改提醒">${icon("edit", "s15")}</button><button class="ib sm" data-remdel="${esc(r.id)}" title="取消這個提醒" aria-label="取消提醒">${icon("trash", "s15")}</button></div>`).join("") : '<p class="hint">還沒有提醒。</p>'}
+    </div>
+    <div class="card"><b>${form.edit ? "修改提醒" : "新增提醒"}</b>
+      <label class="field">要提醒的事<input id="remText" value="${esc(form.text)}" maxlength="60" placeholder="例如：開會"></label>
+      <label class="field">時間<input id="remWhen" type="datetime-local" value="${esc(form.when)}"></label>
+      <div><span>重複</span><div class="segs dark neutral" style="margin-top:8px" role="radiogroup" aria-label="重複">${Object.entries(REPEAT_LABEL).map(([id, l]) => `<button class="${form.repeat === id ? "on" : ""}" role="radio" aria-checked="${form.repeat === id}" data-remrepeat="${id}">${l}</button>`).join("")}</div></div>
+      <div class="btn-row left"><button class="btn primary" data-remsave>${form.edit ? "儲存" : "新增"}</button>${form.edit ? '<button class="btn ghost" data-remreset>不改了</button>' : ""}</div></div>`;
   },
   keys: (s) => `<div class="card">
       ${row("Enter 送出訊息", s.enterSend ? "Shift＋Enter 換行" : "關閉時用 Ctrl＋Enter 送出", sw("enterSend", s.enterSend))}
@@ -1109,7 +1566,7 @@ const PAGES = {
     const eff = state.info?.efforts || {};
     return `<div class="card">
       ${row("預設模型", "新對話使用的模型；每段對話可以在輸入框下方右側切換", `<select class="sel" data-select="model">${(state.info?.models || []).map((m) => `<option value="${esc(m.name)}"${m.name === convModel(null) ? " selected" : ""}>${esc(modelLabel(m.name))}</option>`).join("")}</select>`)}
-      ${row("推理強度（預設）", `選「關」就不思考、直接回答。強度引導思考的深度（題目需要才想深，簡單的事照樣簡短）：新模型 ${Object.entries(EFFORT_LABEL).map(([k, l]) => `${l} 約 ${(state.info?.think_effort_depth || THINK_DEPTH_FALLBACK)[k]}`).join("、")} token，硬上限 ${state.info?.think_hard_cap || THINK_CAP_FALLBACK}。舊模型（r4 以前）換算成上限：${Object.entries(EFFORT_LABEL).map(([k, l]) => `${l} ${eff[k] || ""}`).join("、")} token`, "")}
+      ${row("推理強度（預設）", `選「關」就不思考、直接回答。強度是這一輪思考的上限（簡單的事照樣簡短）：${Object.entries(EFFORT_LABEL).map(([k, l]) => `${l} ${(state.info?.think_budget || THINK_DEPTH_FALLBACK)[k]}`).join("、")} token，所有模型都一樣`, "")}
       <div class="segs dark" style="margin-top:0">${effortSegs(s.think ? s.effort : "off", "data-defeffort")}</div>
       ${row("顯示思考過程", "在回覆上方顯示可展開的「已思考 X 秒」，關掉就只看到回覆", sw("showThink", s.showThink))}</div>
     <div class="card"><div class="row"><b class="lbl">生成參數</b><div class="chips">${[["stable", "穩定"], ["balanced", "平衡"], ["creative", "有創意"]].map(([k, l]) => `<button class="${s.preset === k ? "on" : ""}" data-preset="${k}">${l}</button>`).join("")}</div></div>
@@ -1117,13 +1574,7 @@ const PAGES = {
       ${row("固定回覆（greedy）", "每次都選機率最高的字；測試時用", sw("greedy", s.greedy))}</div>
     <div class="card"><b>上下文與歷史</b>
       <label class="slider"><span class="h"><span>保留最近幾輪對話</span><b data-val="turns">${s.turns} 輪</b></span><input type="range" min="1" max="40" step="1" value="${s.turns}" data-turns></label>
-      ${(() => {
-        const mi = modelInfo(convModel(activeConv())) || (state.info?.models || [])[0] || {};
-        const mx = mi.ctx_max || 0;
-        const opts = [[0, "預設"], [2048, "2K"], [4096, "4K"], [8192, "8K"], [16384, "16K"], [32768, "32K"], [65536, "64K"], [131072, "128K"]];
-        return `<div class="field">推理上下文長度<div class="segs dark">${opts.map(([k, l]) => `<button class="${(s.ctx || 0) === k ? "on" : ""}" data-ctx="${k}" ${k && mx && k > mx ? "disabled" : ""}>${l}</button>`).join("")}</div>
-          <span class="hint">模型最多支援 ${mx ? mx.toLocaleString() : "?"} token，現在用 ${(mi.ctx || 0).toLocaleString() || "?"}；「預設」是 8K 和模型上限取小的。越長越佔顯示卡記憶體、模型離訓練長度越遠效果越差；改了下一則訊息會重新載入模型。</span></div>`;
-      })()}
+      ${ctxSlider(activeConv())}
       <div class="kv"><span>上下文滿了時</span><span class="v">只留最近一句重新開始</span></div></div>`;
   },
   devices: (s) => {
@@ -1146,6 +1597,13 @@ const PAGES = {
       <label class="field">API key（選填）<input id="rKey" type="password" placeholder="${ed?.has_key ? "留空＝沿用原本的 key" : "伺服器有設定才需要"}"><span class="hint">存在這台電腦的 webui/remotes.json，只用來連這台伺服器。</span></label>
       <div class="btn-row left"><button class="btn soft" data-ract="test">測試連線</button><button class="btn primary" data-ract="save">${ed ? "儲存變更" : "新增伺服器"}</button>${ed ? '<button class="btn ghost" data-ract="cancel">取消編輯</button>' : ""}</div>
       <div class="r-result" id="rResult"></div></div>`;
+  },
+  downloads: () => {
+    const d = state.dl;
+    if (!d) return '<div class="card"><span class="hint">讀取清單中…</span></div>';
+    return `<div class="card"><b>模型下載</b><p class="desc">從 Hugging Face 下載模型到這台電腦的 models/；每個檔都會比對 SHA-256，中斷了再按一次會接著下載。下載好的模型會出現在輸入框右下的模型選單。${d.gguf ? "GGUF 放在對應模型的 gguf/，用內建顯示卡（Vulkan）時才會用到。" : "沒有 llama.cpp（webui/llama/），所以不列 GGUF。"}要刪除模型，刪掉 models/ 裡的資料夾就好。</p></div>
+      ${d.error ? `<div class="card"><span class="hint warn">${esc(d.error)}</span></div>` : ""}
+      ${[...(d.models || [])].sort((a, b) => (a.format === "gguf") - (b.format === "gguf")).map(dlRow).join("") || '<div class="card"><span class="hint">清單裡沒有模型</span></div>'}`;
   },
   cards: () => {
     const conv = activeConv();
@@ -1200,14 +1658,16 @@ const PAGES = {
       <div class="card"><div class="row"><b class="lbl">這段對話的記憶<span class="hint" style="display:block;font-weight:400">只跟著目前的對話</span></b><button class="btn soft" data-addmem="c" ${conv ? "" : "disabled"}>＋ 新增</button></div>${list(conv?.memory || [])}</div>
       <div class="card">${row("清空記憶庫", "檔案卡與筆記全部清掉（帳本保留紀錄）", '<button class="btn danger" data-data="memclear">清空</button>')}</div>`;
   },
-  tools: () => `<div class="card">${row("工具模式（實驗）", "讓模型自己決定什麼時候查記憶、記下新的事（回覆上方會出現「想起了」「記住了」，記錯了可以按復原）。關閉時由程式自動召回記憶。", sw("toolMode", state.settings.toolMode))}
-      ${row("現在時間", `讓模型知道現在幾點、幾號、星期幾：問到時間、日期、星期時，在那一句前面附上「${esc(nowText())}」；沒問到就不附（每一句都附時，回覆會常常扯到日期）`, sw("clock", state.settings.clock))}
+  tools: () => `<div class="card">${row("工具", "總開關。開著時，模型自己決定什麼時候用下面開著的工具（查時間、記憶、算數、設提醒、查網頁…），回覆上方會顯示它做了什麼，會改變東西的可以按復原。關掉時模型沒有任何工具，斜線的工具指令與 @來源 也不能用。", sw("toolsOn", toolsOn()))}
+      ${row("權限模式", "模型要用工具時怎麼處理。" + PERM_MODES.map(([, l, d]) => `${l}：${d}`).join("；") + "。每個工具可以另外設規則（下面每一列右邊的按鈕），規則優先於這裡的模式。",
+        `<span class="seg">${PERM_MODES.map(([k, l]) => `<button class="btn ${permMode() === k ? "primary" : "ghost"}" data-perm="${k}">${l}</button>`).join("")}</span>`)}</div>
+    <div class="card"><div class="lbl" style="margin-bottom:8px"><b>工具清單</b><span class="hint" style="display:block;font-weight:400">工具是給模型用的：同一類的工具合成一個開關，開著的會放進它的工具表，由它自己決定什麼時候呼叫。你打的斜線指令是「這一輪一定要用這個工具」：<code>/calc 一打雞蛋的三倍</code>（參數由模型寫）或 <code>/calc expr=12*3</code>（照你寫的執行，不再問）。綠燈＝只讀；黃燈＝會改變東西，可以復原；唯讀模式下指令也不能改東西。</span></div>
+      ${toolRows()}</div>
+    <div class="card"><div class="lbl" style="margin-bottom:8px"><b>上下文</b><span class="hint" style="display:block;font-weight:400">對話變長時分三層處理：每一輪結束拿掉思考與用過的查詢結果；用量超過門檻時把較早的對話整理成一段摘要（原文她仍然可以回想）；也可以自己打 <code>/compact</code>。門檻是上下文長度的百分比；<code>/autocompact 2500</code> 這種 token 數也會換算成百分比。</span></div>
+      ${compactSlider(activeConv())}
+      ${row("讓角色搜尋其他對話", "開著時，角色找記憶的時候也會搜尋你和同一個角色的其他對話。不論開關，都可以在訊息裡寫 @對話 指定這一次要搜。", sw("recallArchive", state.settings.recallArchive))}
       ${row("設定集檢索", "長門櫻卡：問到常夜界、神樹、禍墮、她的過去，或問她的生日、年齡、外表時，把設定集裡最相關的一兩段放進上下文；沒問到、或談到難過想不開的事時不放。r3 實測：設定集題目 34% → 60%，其他題目不變。", sw("lore", state.settings.lore))}</div>
-    <div class="card"><div class="lbl" style="margin-bottom:8px"><b>工具與風險等級</b></div>
-      ${row("記憶搜尋 mem_search", "只讀：直接執行", '<span class="pill green">綠燈</span>')}
-      ${row("記憶寫入 mem_save", "寫入：執行並記帳，可以復原；密碼、卡號、證號不記", '<span class="pill amber">黃燈</span>')}
-      ${row("時間 now、計算 calc", "只讀：已經可以執行；模型還沒學過，等訓練資料加入後才放進工具表", '<span class="pill">待訓練</span>')}
-      ${row("自訂工具", "註冊外部工具（API、查詢）", '<span class="pill amber">預留</span>')}</div>`,
+    <div class="card"><div class="lbl" style="margin-bottom:8px"><b>指令</b><span class="hint" style="display:block;font-weight:400">這幾個由程式處理，不經過模型，也不受工具總開關影響。</span></div>${commandRows() || '<span class="hint">正在讀取…</span>'}</div>`,
   safety: (s) => `<div class="card"><div class="row top"><span class="lbl"><b>成人內容模式</b><p class="desc" style="margin-top:6px">開啟後，18+ 角色卡可以進行成人與性內容。只限年滿 18 歲的成年人使用。未成年人的性內容、詢問自殺方法、危機時附上求助資源是固定防護，不受這個開關影響。</p></span>${sw("adult", state.adult)}</div>
       ${row("記住這台電腦的成人模式", "開啟後確認一次就會記住，下次開網頁不用再確認（只在你自己的電腦這樣設定）", sw("adultRemember", s.adultRemember))}</div>
     ${state.adultAsk ? `<div class="confirm" role="dialog" aria-label="年齡確認"><b>確認你已年滿 18 歲</b><p>成人內容模式只限成年人。這個確認只在這次開啟有效；關掉網頁或重新整理後要再確認一次。</p>
@@ -1237,16 +1697,34 @@ function getDeep(path) { return path.split(".").reduce((o, k) => o?.[k], state.s
 $("setSearch").addEventListener("input", renderSettings);
 $("settings").addEventListener("click", async (e) => {
   const t = e.target;
-  if (t === $("settings")) { closeSettings(); return; }       // 點視窗外面關閉
+  if (t === $("settings")) { closeSettings(); return; }
   const pg = t.closest("[data-page]");
   if (pg && pg.dataset.page === "about") setTimeout(healthLoop, 0);
   if (pg && pg.dataset.page === "devices") refreshDevices().then(() => { if (state.page === "devices") renderSettings(); });
+  if (pg && pg.dataset.page === "tools") loadTools().then(() => { if (state.page === "tools") renderSettings(); });
   if (pg) { state.page = pg.dataset.page; state.editCard = undefined; state.adultAsk = false; renderSettings(); $("settings").querySelector(".set-scroll").scrollTop = 0; return; }
+  const pm = t.closest("[data-perm]");
+  if (pm) { state.settings.permMode = pm.dataset.perm; saveSoon(); renderSettings(); return; }
+  const tr = t.closest("[data-toolrule]");
+  if (tr) {
+    const names = tr.dataset.toolrule.split(","), rules = { ...(state.settings.toolRules || {}) };
+    const next = RULES[(RULES.findIndex(([k]) => k === (rules[names[0]] || "")) + 1) % RULES.length][0];
+    for (const n of names) { if (next) rules[n] = next; else delete rules[n]; }
+    state.settings.toolRules = rules; saveSoon(); renderSettings(); return;
+  }
+  if (ctxSliderClick(t)) { renderSettings(); return; }
+  const tt = t.closest("[data-tooltoggle]");
+  if (tt) {
+    const names = tt.dataset.tooltoggle.split(","), off = new Set(state.settings.toolsOff || []);
+    const turnOn = names.every((n) => off.has(n));
+    for (const n of names) { if (turnOn) off.delete(n); else off.add(n); }
+    state.settings.toolsOff = [...off]; saveSoon(); renderSettings(); return;
+  }
   const tg = t.closest("[data-toggle]");
   if (tg) {
     const k = tg.dataset.toggle;
     if (k === "adult") { if (state.adult) { state.adult = false; state.adultAsk = false; state.settings.adultOn = false; saveSoon(); } else state.adultAsk = true; renderSettings(); return; }
-    if (k === "adultRemember") state.settings.adultOn = state.settings.adultRemember ? false : !!state.adult;   // 關掉＝忘記；打開＝記住現在的狀態
+    if (k === "adultRemember") state.settings.adultOn = state.settings.adultRemember ? false : !!state.adult;
     if (k === "anim" && lowActive()) { toast("低效能模式開啟中，動畫固定關閉"); return; }
     setDeep(k, !getDeep(k));
     if (k === "think") { const c = activeConv(); if (c && !c.messages.length) c.think = null; }
@@ -1266,10 +1744,31 @@ $("settings").addEventListener("click", async (e) => {
   if (th) { state.settings.theme = th.dataset.themePick; saveSoon(); applyLook(); renderSettings(); return; }
   const st = t.closest("[data-stat]");
   if (st) { const k = st.dataset.stat; state.settings.stats[k] = !state.settings.stats[k]; saveSoon(); renderSettings(); renderMessages(); return; }
+  const avb = t.closest("[data-avatar]");
+  if (avb) {
+    if (avb.dataset.avatar === "clear") { state.settings.avatar = ""; saveSoon(); applyLook(); renderSettings(); renderMessages(); return; }
+    readAvatarFile().then((url) => {
+      if (!url) return;
+      state.settings.avatar = url; saveSoon(); applyLook(); renderSettings(); renderMessages(); toast("已更新頭像");
+    });
+    return;
+  }
   const nc = t.closest("[data-namecolor]");
   if (nc) { state.settings.nameColor = nc.dataset.namecolor; saveSoon(); renderSettings(); renderMessages(); return; }
   const sg = t.closest("[data-stage]");
-  if (sg) { state.settings.stage = sg.dataset.stage; saveSoon(); renderSettings(); if (state.call) renderStage(); return; }
+  if (sg) { state.settings.stage = sg.dataset.stage; saveSoon(); renderSettings(); if (state.call?.video) state.stage?.setMode(sg.dataset.stage); return; }
+  const ltm = t.closest("[data-look-time]");
+  if (ltm) { await setLook3d({ time: lookTime(ltm.dataset.lookTime) }); renderSettings(); return; }
+  const lk = t.closest("[data-look-scene], [data-look-shade], [data-look-color], [data-look-quality], [data-look-lines]");
+  if (lk) {
+    await setLook3d(lk.dataset.lookScene ? { scene: lk.dataset.lookScene } : lk.dataset.lookShade ? { shade: lk.dataset.lookShade }
+      : lk.dataset.lookQuality ? { quality: lk.dataset.lookQuality } : lk.dataset.lookLines ? { lines: lk.dataset.lookLines } : { color: lk.dataset.lookColor });
+    renderSettings();
+    return;
+  }
+  const idle = t.closest("[data-stage-idle]");
+  if (idle) { state.settings.stageIdle = Number(idle.dataset.stageIdle); saveSoon(); state.stage?.setIdle(idleSeconds()); renderSettings(); return; }
+  if (await remClick(t)) return;
   const lt = t.closest("[data-light]");
   if (lt) { state.settings.stageOpt.light = lt.dataset.light; saveSoon(); renderSettings(); return; }
   const de = t.closest("[data-defeffort]");
@@ -1278,7 +1777,7 @@ $("settings").addEventListener("click", async (e) => {
     state.settings.think = k !== "off";
     if (k !== "off") state.settings.effort = k;
     const c = activeConv();
-    if (c && !c.messages.length) { c.think = null; c.effort = ""; }     // 還沒開始聊的對話跟著預設
+    if (c && !c.messages.length) { c.think = null; c.effort = ""; }
     saveSoon(); renderSettings(); return;
   }
   const pr = t.closest("[data-preset]");
@@ -1289,13 +1788,11 @@ $("settings").addEventListener("click", async (e) => {
   if (uc) {
     state.settings.defaultCard = uc.dataset.usecard;
     const conv = activeConv();
-    if (conv && !conv.messages.length) { conv.cardId = uc.dataset.usecard; queueCtx(); }   // 還沒開始聊的對話跟著換
+    if (conv && !conv.messages.length) { conv.cardId = uc.dataset.usecard; queueCtx(); }
     saveSoon(); renderSettings();
     toast("新對話會使用這個角色");
     return;
   }
-  const cx = t.closest("[data-ctx]");
-  if (cx && !cx.disabled) { state.settings.ctx = Number(cx.dataset.ctx); saveSoon(); renderSettings(); toast("下一則訊息會用新的上下文長度重新載入模型"); return; }
   const dc = t.closest("[data-disc],[data-adultcard],[data-guilt]");
   if (dc && !dc.disabled) { for (const x of dc.parentElement.children) x.classList.toggle("on", x === dc); return; }
   const ca = t.closest("[data-cardact]");
@@ -1304,6 +1801,8 @@ $("settings").addEventListener("click", async (e) => {
   if (dd) { state.settings.device = dd.dataset.defdevice; saveSoon(); renderSettings(); toast("本機模型的推理裝置已更新（下一則訊息生效）"); return; }
   const ra = t.closest("[data-ract]");
   if (ra) { await remoteAction(ra.dataset.ract, ra.dataset.rid); return; }
+  const dlBtn = t.closest("[data-dlact]");
+  if (dlBtn) { await dlAction(dlBtn.dataset.dlact, dlBtn.dataset.dlid); return; }
   const am = t.closest("[data-addmem]");
   if (am) {
     const txt = await dialog(am.dataset.addmem === "g" ? "新增筆記（例如「喜歡喝無糖綠茶」）" : "新增這段對話的記憶", { input: "" });
@@ -1328,6 +1827,15 @@ $("settings").addEventListener("click", async (e) => {
 });
 $("settings").addEventListener("input", (e) => {
   const t = e.target;
+  if (ctxSliderInput(t, $("settings"), activeConv())) return;
+  if (t.dataset.look) {
+    const v = t.dataset.look === "color" ? t.value : Number(t.value);
+    setLook3d({ [t.dataset.look]: v });
+    const label = $("setContent").querySelector(`[data-val="look.${t.dataset.look}"]`);
+    if (label) label.textContent = lookLabel(t.dataset.look, v);
+    return;
+  }
+  if (t.id === "remText" || t.id === "remWhen") { (state.rem.form ||= remFormDefault())[t.id === "remText" ? "text" : "when"] = t.value; return; }
   if (t.dataset.input) { state.settings[t.dataset.input] = t.value.trim().slice(0, 24); saveSoon(); applyLook(); }
   if (t.dataset.gen) {
     const k = t.dataset.gen;
@@ -1343,13 +1851,52 @@ $("settings").addEventListener("change", (e) => {
   const t = e.target;
   if (t.dataset.select === "model") { state.settings.model = t.value; saveSoon(); }
   if (t.hasAttribute("data-pagesel")) { state.page = t.value; renderSettings(); }
+  if ("ctxslider" in t.dataset) { renderSettings(); toast("下一則訊息會用新的上下文長度重新載入模型"); }
   if (t.dataset.gen) renderSettings();
 });
+const dlSize = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : Math.max(1, Math.round(n / 1e6)) + " MB");
+function dlNote(m) {
+  const job = m.job;
+  if (job && !job.finished) return `${dlSize(job.done)}／${dlSize(job.all)} · ${esc(job.file)}`;
+  if (job?.error) return esc(job.error);
+  if (m.state === "installed") return `已安裝（models/${esc(m.format === "gguf" ? m.base + "/gguf" : m.id)}/）`;
+  if (m.state === "taken") return `models/${esc(m.format === "gguf" ? m.base + "/gguf" : m.id)}/ 已經有同名的模型（不是從這裡下載的），不會蓋掉`;
+  if (m.state === "needs_base") return `先下載 ${esc(m.base)}：GGUF 會放在它的資料夾裡`;
+  return "";
+}
+function dlRow(m) {
+  const busy = m.job && !m.job.finished;
+  const btn = busy ? `<button class="btn ghost" data-dlact="cancel" data-dlid="${esc(m.id)}">取消</button>`
+    : m.state === "taken" || m.state === "needs_base" ? ""
+    : `<button class="btn ${m.state === "installed" ? "ghost" : "primary"}" data-dlact="start" data-dlid="${esc(m.id)}">${m.state === "installed" ? "重新下載" : "下載"}</button>`;
+  const note = dlNote(m);
+  return `<div class="card"><div class="row"><span class="lbl"><b>${esc(m.title)}</b><span class="hint">${esc(m.id)} · ${dlSize(m.size)} · ${m.format === "gguf" ? "GGUF：推理裝置選內建顯示卡（Vulkan）時用" : "PyTorch：GPU（CUDA）、CPU 都能跑"}</span></span>${btn}</div>
+    ${m.description ? `<p class="desc">${esc(m.description)}</p>` : ""}${m.license ? `<span class="hint">授權：${esc(m.license)}</span>` : ""}
+    ${busy ? `<div class="dl-bar"><i style="width:${(m.job.all ? 100 * m.job.done / m.job.all : 0).toFixed(1)}%"></i></div>` : ""}${note ? `<span class="hint${m.job?.error ? " warn" : ""}">${note}</span>` : ""}</div>`;
+}
+async function loadDownloads() {
+  const before = new Set((state.dl?.models || []).filter((m) => m.job && !m.job.finished).map((m) => m.id));
+  try { state.dl = await (await fetch("/api/downloads")).json(); } catch { state.dl = { models: [], error: "WebUI 後端沒有回應" }; }
+  const models = state.dl.models || [];
+  if (models.some((m) => before.has(m.id) && m.job?.finished && !m.job.error)) {
+    try { state.info = { ...state.info, ...(await (await fetch("/api/info")).json()) }; } catch {}
+    renderAll();
+  }
+  if (!$("settings").hidden && state.page === "downloads") renderSettings();
+  clearTimeout(state.dlTimer);
+  if (models.some((m) => m.job && !m.job.finished)) state.dlTimer = setTimeout(loadDownloads, 1000);
+}
+async function dlAction(act, id) {
+  const r = await fetch("/api/downloads/" + encodeURIComponent(id), { method: act === "cancel" ? "DELETE" : "POST" }).catch(() => null);
+  const j = r ? await r.json().catch(() => ({})) : { error: "WebUI 後端沒有回應" };
+  if (!r || !r.ok || j.ok === false) toast(j.error || (act === "cancel" ? "已經停了" : "沒辦法下載"));
+  await loadDownloads();
+}
 async function remoteAction(act, rid) {
   const result = (text, bad = false) => { const r = $("rResult"); if (r) { r.textContent = text; r.classList.toggle("bad", bad); } };
   const form = () => ({ name: ($("rName")?.value || "").trim(), url: ($("rUrl")?.value || "").trim(), api_key: ($("rKey")?.value || "").trim() });
   const applyModels = (j) => { if (j.models && state.info) state.info.models = j.models; };
-  const reloadInfo = async () => { try { state.info = { ...state.info, ...(await (await fetch("/api/info")).json()) }; } catch { /* 伺服器沒回應 */ } };
+  const reloadInfo = async () => { try { state.info = { ...state.info, ...(await (await fetch("/api/info")).json()) }; } catch {} };
   if (act === "ask-again") { state.allowLowVram = false; renderSettings(); toast("GPU 記憶體不夠時會再詢問"); return; }
   if (act === "edit") { state.editRemote = rid; renderSettings(); return; }
   if (act === "cancel") { state.editRemote = null; renderSettings(); return; }
@@ -1490,66 +2037,113 @@ async function dataAction(act) {
   if (act === "clear") {
     if (!(await dialog("刪除這個瀏覽器裡的所有對話？這個動作不能復原，建議先匯出。", { okText: "全部刪除" }))) return;
     if (state.sending) state.abort?.abort();
+    state.convs.forEach((c) => dropSession(c.id));
     state.convs = [];
     newConv();
     saveNow(); renderAll(); toast("已刪除所有對話");
   }
 }
 
-// ---------------------------------------------------------------- 通話
-const STAGES = {
-  live2d: ["Live2D 舞台", "預留：放入長門櫻的 Live2D 模型後，這裡會有眨眼、嘴型同步、待機動作"],
-  "3d": ["3D 模型舞台", "預留：FBX 模型、光照與全息投影、動作選擇"],
-  avatar: ["頭像模式", "只顯示頭像與說話音量，最省資源"],
-};
-function openCall(video) {
+let stageManifest;
+async function stageModels(entry) {
+  if (stageManifest === undefined) stageManifest = await fetch("/stage/manifest.json").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const key = entry?.card?.name === "長門櫻" || /nagato/.test(entry?.id || "") ? "nagato" : entry?.id;
+  const defs = stageManifest?.characters?.[key] || {};
+  return Object.fromEntries(Object.entries(defs).map(([kind, def]) => [kind, { base: "/stage/", ...def }]));
+}
+const idleSeconds = () => (state.settings.stageIdle > 0 ? state.settings.stageIdle * 60 : 1e9);
+async function setLook3d(change) {
+  state.settings.look3d = { ...state.settings.look3d, ...change };
+  saveSoon();
+  await state.stage?.setStyle(state.settings.look3d);
+}
+function drawCaption(line) {
+  const c = $("caption");
+  c.hidden = !line;
+  if (line) c.innerHTML = `<b>${esc(line.who || cardName(convCard(activeConv())))}</b>${esc(String(line.text).slice(-160))}`;
+}
+const CAPS = window.NSLMCaptions ? NSLMCaptions.create({ onChange: drawCaption }) : null;
+function caption(owner, text, who) {
+  if (CAPS) return CAPS.set(owner, text, who || "");
+  drawCaption(text ? { owner, text, who } : null);
+  return true;
+}
+let replyCapTimer = 0;
+function captionTick() {
+  const c = state.call;
+  if (!c) return;
+  const typing = !!$("ccInput").value.trim() || !!$("input").value.trim();
+  CAPS?.busy(state.sending || c.speaking || typing);
+  CAPS?.tick();
+  if (typing || state.sending) state.stage?.userActive();
+}
+function stageSay(text) { if (state.call && text) caption("ambient", text); }
+async function openCall(video) {
   closePops();
-  const entry = convCard(activeConv());
-  state.call = { video, start: Date.now(), speak: state.call?.speak ?? state.settings.tts, chat: true, timer: 0, bars: 0 };
-  for (const id of ["callAv", "stageAv"]) {
-    $(id).src = entry.avatar ? "/" + entry.avatar : "/static/logo.png";
-  }
-  $("callTitle").textContent = `與 ${cardName(entry)} 通話中`;
-  $("callInfo").textContent = `${modelLabel(convModel(activeConv()))}`;
+  if (state.call) closeCall();
+  const conv = activeConv() || newConv(), entry = convCard(conv);
+  const avatar = entry.avatar ? "/" + entry.avatar : "/static/logo.png";
+  const models = await stageModels(entry);
+  state.call = { video, start: Date.now(), speak: state.call?.speak ?? state.settings.tts, timer: 0, turn: 0, speaking: false };
+  $("callAv").src = avatar;
+  $("callTitle").textContent = `與 ${cardName(entry)} ${video ? "視訊" : "語音"}通話中`;
+  $("callInfo").textContent = `${modelLabel(convModel(conv))}`;
   $("call").hidden = false;
-  $("call").classList.remove("chat-closed");
-  $("cChat").setAttribute("aria-pressed", "true");
+  $("call").classList.toggle("chat-closed", matchMedia("(max-width: 1100px)").matches);
+  $("cChat").setAttribute("aria-pressed", String(!$("call").classList.contains("chat-closed")));
   $("cSpeak").setAttribute("aria-pressed", String(state.call.speak));
   $("caption").hidden = true;
-  $("bars").innerHTML = "<span></span>".repeat(12);
-  renderStage();
+  state.stage = window.NSLMStage ? NSLMStage.create($("stage"), { mode: video ? state.settings.stage : "avatar", avatar, name: cardName(entry), low: lowActive(), model: models,
+    style: state.settings.look3d, idleSeconds: idleSeconds(), onSay: stageSay }) : null;
+  $("gridFloor").hidden = !(video && state.settings.stage === "3d" && state.settings.look3d.scene !== "room");
+  CAPS?.reset();
+  state.call.capTick = setInterval(captionTick, 200);
   renderCallChat();
   state.call.timer = setInterval(tickCall, 1000);
   tickCall();
-  $("ccInput").focus();
+  state.stage?.play("wave");
+  state.stage?.setExpression("happy", { hold: 3 });
 }
 function closeCall() {
   if (!state.call) return;
   clearInterval(state.call.timer);
-  clearInterval(state.call.bars);
+  clearInterval(state.call.capTick);
+  clearTimeout(replyCapTimer);
   window.speechSynthesis?.cancel();
+  state.stage?.dispose();
+  state.stage = null;
+  CAPS?.reset();
   state.call = null;
+  $("callMenu").hidden = true; $("cSettings").setAttribute("aria-expanded", "false");
   $("call").hidden = true;
 }
 function tickCall() {
   const s = Math.floor((Date.now() - state.call.start) / 1000);
   $("callTime").textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
-function renderStage() {
-  const low = lowActive();
-  const mode = low ? "avatar" : state.settings.stage;
-  const [title, hint] = STAGES[mode];
-  $("stageTitle").textContent = title;
-  $("stageHint").textContent = low && state.settings.stage !== "avatar" ? "低效能模式：先用頭像，Live2D／3D 不自動載入（可在 設定 › 外觀 關閉低效能模式）" : hint;
-  $("gridFloor").hidden = !(mode === "3d" && state.settings.stageOpt.grid);
-  clearInterval(state.call.bars);
-  const bars = [...$("bars").children];
-  if (!low) {
-    state.call.bars = setInterval(() => {
-      const on = state.sending;
-      bars.forEach((b) => { b.style.height = (on ? 6 + Math.random() * 22 : 6) + "px"; });
-    }, 140);
-  }
+function callSay(text) {
+  const c = state.call, st = state.stage;
+  if (!c || !st) return;
+  const turn = ++c.turn, t0 = Date.now();
+  if (!st.express(text, 8)) st.setExpression("neutral");
+  caption("reply", text);
+  const go = () => {
+    if (state.call !== c || c.turn !== turn) return;
+    if (!st.talkReady() && Date.now() - t0 < 6000) { setTimeout(go, 150); return; }
+    c.speaking = true;
+    st.setState("speaking");
+    const secs = st.speak(text);
+    if (c.speak) speak(text);
+    setTimeout(() => {
+      if (state.call !== c || c.turn !== turn) return;
+      c.speaking = false;
+      st.stopSpeaking();
+      st.setState("idle");
+      clearTimeout(replyCapTimer);
+      replyCapTimer = setTimeout(() => CAPS?.clear("reply"), 6000);
+    }, secs * 1000 + 400);
+  };
+  go();
 }
 function renderCallChat() {
   const conv = activeConv();
@@ -1557,17 +2151,101 @@ function renderCallChat() {
   $("ccTitle").textContent = conv ? conv.title : "新對話";
   const msgs = (conv?.messages || []).slice(-60);
   $("ccList").innerHTML = msgs.map((m) => {
+    if (m.role === "event") return `<div class="event-note">${icon("bell")}<span>${esc(m.content)}</span></div>`;
     const ai = m.role === "assistant";
-    return `<div class="cc-msg"><span class="av${ai ? " ai" : ""}"${ai && entry.avatar ? ` style="background-image:url('/${entry.avatar}')"` : ""}>${ai ? (entry.avatar ? "" : esc(cardName(entry).slice(0, 1))) : esc((state.settings.nickname || "你").slice(0, 1))}</span>
+    return `<div class="cc-msg"><span class="av${ai ? " ai" : ""}"${ai && entry.avatar ? ` style="background-image:url('/${entry.avatar}')"` : ""}>${ai ? (entry.avatar ? "" : esc(cardName(entry).slice(0, 1))) : esc(myInitial())}</span>
       <div class="col"><div class="who"><b class="${ai ? "name-ai" : "name-me"}">${esc(ai ? cardName(entry) : state.settings.nickname || "你")}</b><time>${clock(m.ts)}</time></div><div class="body">${m.error ? `<span class="err">${esc(m.content)}</span>` : md(m.content)}</div></div></div>`;
   }).join("") || `<div class="hint" style="padding:0 16px">還沒有訊息。可以直接打字，回覆會顯示在這裡和舞台字幕。</div>`;
   $("ccList").scrollTop = $("ccList").scrollHeight;
 }
-function showCaption(text) {
-  const c = $("caption");
-  c.hidden = false;
-  c.innerHTML = `<b>${esc(cardName(convCard(activeConv())))}</b>${esc(String(text).slice(-160))}`;
+
+state.rem = { store: { seq: 0, items: [] }, form: null };
+const REPEAT_LABEL = { none: "一次", daily: "每天", weekdays: "平日", weekly: "每週" };
+const pad2 = (n) => String(n).padStart(2, "0");
+const remStamp = (d = new Date()) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+function remDate(when) {
+  const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d)$/.exec(when || "");
+  return m ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) : null;
 }
+function remLine(r) {
+  const d = remDate(r.when);
+  if (!d) return r.when;
+  return `${d.getMonth() + 1}/${d.getDate()}（${"日一二三四五六"[d.getDay()]}）${pad2(d.getHours())}:${pad2(d.getMinutes())}${r.repeat && r.repeat !== "none" ? " · " + REPEAT_LABEL[r.repeat] : ""}`;
+}
+async function remOp(op, args) {
+  const r = await fetch("/api/reminders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, args: args || {}, now: remStamp() }) });
+  const j = await r.json();
+  if (j.store) state.rem.store = j.store;
+  if (!$("settings").hidden && state.page === "reminders") renderSettings();
+  return j.out;
+}
+async function refreshReminders() {
+  try { state.rem.store = (await (await fetch("/api/reminders")).json()).store || state.rem.store; } catch {}
+  if (!$("settings").hidden && state.page === "reminders") renderSettings();
+}
+function remFormDefault() {
+  const d = new Date(Date.now() + 3600e3);
+  d.setMinutes(0, 0, 0);
+  return { text: "", when: remStamp(d).replace(" ", "T"), repeat: "none", edit: "" };
+}
+async function remClick(t) {
+  const form = state.rem.form || (state.rem.form = remFormDefault());
+  const del = t.closest("[data-remdel]"), ed = t.closest("[data-remedit]"), rp = t.closest("[data-remrepeat]");
+  if (del) { toast(await remOp("cancel", { id: del.dataset.remdel })); if (form.edit === del.dataset.remdel) { state.rem.form = null; renderSettings(); } return true; }
+  if (ed) {
+    const r = state.rem.store.items.find((x) => x.id === ed.dataset.remedit);
+    if (r) { state.rem.form = { text: r.text, when: r.when.replace(" ", "T"), repeat: r.repeat, edit: r.id }; renderSettings(); }
+    return true;
+  }
+  if (rp) { form.repeat = rp.dataset.remrepeat; renderSettings(); return true; }
+  if (t.closest("[data-remreset]")) { state.rem.form = null; renderSettings(); return true; }
+  if (t.closest("[data-remsave]")) {
+    if (!form.text.trim()) { toast("要提醒什麼事？"); return true; }
+    const old = form.edit && state.rem.store.items.find((r) => r.id === form.edit);
+    if (old) await remOp("cancel", { id: old.id });
+    const out = await remOp("add", { text: form.text, when: form.when.replace("T", " "), repeat: form.repeat });
+    if (!String(out).startsWith("已設定 ")) { if (old) await remOp("add", old); toast(String(out).replace(/^錯誤：/, "")); return true; }
+    state.rem.form = null; toast(out); renderSettings();
+    return true;
+  }
+  return false;
+}
+const modelTools = (name) => modelInfo(name)?.tools || [];
+let remBusy = false;
+async function remTick() {
+  const now = remStamp();
+  if (remBusy || !(state.rem.store.items || []).some((r) => r.when <= now)) return;
+  remBusy = true;
+  try { for (const f of (await remOp("fire")) || []) await remAnnounce(f); } finally { remBusy = false; }
+}
+async function remAnnounce(f) {
+  state.stage?.emote?.("exclaim");
+  const conv = activeConv() || newConv();
+  const late = Date.now() - (remDate(f.when)?.getTime() || Date.now()) > 5 * 60e3;
+  if (toolsOn() && f.line && !late && modelTools(convModel(conv)).includes("remind_add")) {
+    for (let i = 0; i < 360 && state.sending; i++) await new Promise((r) => setTimeout(r, 250));
+    if (!state.sending) {
+      toast("提醒 · " + f.text);
+      state.stage?.userActive();
+      let fell = false;
+      await send("提醒時間到了：" + f.line, { event: true, onFallback: () => { fell = true; } });
+      if (!fell) return;
+    }
+  }
+  remAnnounceFixed(f);
+}
+function remAnnounceFixed(f) {
+  const late = Date.now() - (remDate(f.when)?.getTime() || Date.now()) > 5 * 60e3;
+  const line = late ? `剛才 ${remLine(f).split(" · ")[0]} 有一個提醒：${f.text}` : `時間到了：${f.text}`;
+  toast("提醒 · " + f.text);
+  const conv = activeConv() || newConv();
+  conv.messages.push({ role: "assistant", content: line, ts: Date.now(), reminder: true });
+  conv.updated = Date.now();
+  renderMessages(); saveSoon();
+  if (state.call) { renderCallChat(); state.stage?.userActive(); if (!state.sending) callSay(line); else caption("reply", line); }
+}
+setInterval(() => remTick().catch(() => {}), 15000);
+setTimeout(() => { refreshReminders(); remTick().catch(() => {}); }, 2000);
 function ccSend() {
   const t = $("ccInput").value.trim();
   if (!t) return;
@@ -1594,19 +2272,82 @@ $("cSpeak").addEventListener("click", () => {
   if (!state.call.speak) window.speechSynthesis?.cancel();
   toast(state.call.speak ? "會朗讀回覆（瀏覽器內建語音）" : "不朗讀回覆");
 });
-$("cSettings").addEventListener("click", () => openSettings("voice"));
+const LOOK_TIMES = [["auto", "自動"], [7, "早晨"], [12, "中午"], [17.5, "黃昏"], [21, "晚上"], [1, "深夜"]];
+const lookTime = (v) => (v === "auto" ? "auto" : Number(v));
+const CM_STAGES = [["live2d", "Live2D"], ["3d", "3D 模型"], ["avatar", "頭像"]], CM_SCENES = [["room", "房間"], ["plain", "純背景"]];
+function renderCallMenu() {
+  const c = state.call, conv = activeConv();
+  if (!c) return;
+  const cur = convModel(conv), on = convThink(conv), effort = convEffort(conv);
+  const stageNow = c.video ? state.settings.stage : "avatar";
+  const models = (state.info?.models || []).map((m) => m.name);
+  const seg = (list, now, attr, label) => `<div class="segs dark neutral" role="radiogroup" aria-label="${label}">${list.map(([id, l]) => `<button class="${now === id ? "on" : ""}" role="radio" aria-checked="${now === id}" ${attr}="${id}">${l}</button>`).join("")}</div>`;
+  $("callMenu").innerHTML = `<div class="cm-sec"><b>舞台</b>${seg(CM_STAGES, stageNow, "data-cm-stage", "舞台")}
+      ${stageNow === "3d" ? seg(CM_SCENES, state.settings.look3d.scene, "data-cm-scene", "場景") : ""}
+      ${stageNow === "3d" && state.settings.look3d.scene === "room" ? seg(LOOK_TIMES, state.settings.look3d.time, "data-cm-time", "房間的時間") : ""}</div>
+    <div class="cm-sec"><b>模型</b>
+      ${models.length > 1
+        ? `<select class="sel" data-cm-model aria-label="模型">${models.map((m) => `<option value="${esc(m)}"${m === cur ? " selected" : ""}>${esc(modelLabel(m))}</option>`).join("")}</select>`
+        : `<span class="cm-val">${esc(cur ? modelLabel(cur) : "沒有模型")}</span>`}</div>
+    <div class="cm-sec"><b>推理強度</b>
+      ${thinkAvail(cur) ? `<div class="segs dark" role="radiogroup" aria-label="推理強度">${effortSegs(on ? effort : "off", "data-cm-effort")}</div>
+      <span class="hint">${esc(on ? effortHint(cur, effort) : "不思考，直接回答（通話時最快）")}</span>` : `<span class="cm-val">這個模型不能思考</span>`}</div>
+    <div class="cm-row"><span>朗讀回覆<em>瀏覽器內建語音</em></span>${sw("callSpeak", c.speak)}</div>
+    <button class="mp-link" data-cm-more>${icon("sliders", "s17")}<span>完整的語音與視訊設定</span>${icon("right", "s15")}</button>`;
+}
+function toggleCallMenu(open = $("callMenu").hidden) {
+  $("callMenu").hidden = !open;
+  $("cSettings").setAttribute("aria-expanded", String(open));
+  if (open) renderCallMenu();
+}
+$("callMenu").addEventListener("click", async (e) => {
+  e.stopPropagation();
+  const c = state.call, conv = activeConv();
+  if (!c || !conv) return;
+  const st = e.target.closest("[data-cm-stage]"), sc = e.target.closest("[data-cm-scene]"), ef = e.target.closest("[data-cm-effort]"), tg = e.target.closest("[data-toggle]");
+  if (sc) { await setLook3d({ scene: sc.dataset.cmScene }); if (state.call === c) renderCallMenu(); return; }
+  const tm = e.target.closest("[data-cm-time]");
+  if (tm) { await setLook3d({ time: lookTime(tm.dataset.cmTime) }); if (state.call === c) renderCallMenu(); return; }
+  if (st) {
+    const mode = st.dataset.cmStage;
+    if (mode !== "avatar") { state.settings.stage = mode; c.video = true; } else c.video = false;
+    $("callTitle").textContent = `與 ${cardName(convCard(conv))} ${c.video ? "視訊" : "語音"}通話中`;
+    $("gridFloor").hidden = !(c.video && mode === "3d" && state.settings.look3d.scene !== "room");
+    saveSoon(); renderCallMenu();
+    await state.stage?.setMode(mode);
+    if (state.call === c) renderCallMenu();
+  } else if (ef) {
+    const k = ef.dataset.cmEffort;
+    conv.think = k !== "off"; state.settings.think = conv.think;
+    if (k !== "off") { conv.effort = k; state.settings.effort = k; }
+    saveSoon(); renderChip(); renderCallMenu();
+  } else if (tg) {
+    if (tg.dataset.toggle === "callSpeak") $("cSpeak").click();
+    renderCallMenu();
+  } else if (e.target.closest("[data-cm-more]")) { toggleCallMenu(false); openSettings("voice"); }
+});
+$("callMenu").addEventListener("change", (e) => {
+  const conv = activeConv();
+  if (!("cmModel" in e.target.dataset) || !conv) return;
+  conv.model = e.target.value; state.settings.model = e.target.value;
+  saveSoon(); renderChip(); $("callInfo").textContent = modelLabel(convModel(conv)) || "";
+  if (!modelInfo(conv.model)?.meta?.loaded) toast(`下一則訊息會用 ${modelLabel(conv.model)}（會先載入模型）`);
+  renderCallMenu();
+});
+$("call").addEventListener("click", (e) => { if (!$("callMenu").hidden && !e.target.closest("#callMenu, #cSettings")) toggleCallMenu(false); });
+$("cSettings").addEventListener("click", (e) => { e.stopPropagation(); toggleCallMenu(); });
 $("stageGear").addEventListener("click", () => openSettings("voice"));
 $("ccSend").addEventListener("click", ccSend);
 $("ccInput").addEventListener("input", () => autosize($("ccInput"), 140));
 $("ccInput").addEventListener("keydown", (e) => enterHandler(e, ccSend));
 
-// ---------------------------------------------------------------- 快捷鍵
 document.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
   if (e.key === "Escape") {
     if ($("dlg").open) return;
     if (!$("modelPop").hidden || !$("ctxPop").hidden || !$("attachMenu").hidden) { closePops(); return; }
     if (!$("settings").hidden) { closeSettings(); return; }
+    if (state.call && !$("callMenu").hidden) { toggleCallMenu(false); return; }
     if (state.call) { closeCall(); return; }
     $("app").classList.remove("side-open", "profile-force");
     return;
@@ -1621,7 +2362,6 @@ document.addEventListener("keydown", (e) => {
 });
 matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => { if (state.settings.theme === "auto") applyLook(); });
 
-// ---------------------------------------------------------------- 啟動
 function renderAll() {
   applyLook();
   renderConvList();
@@ -1659,9 +2399,10 @@ async function boot() {
     state.info = { models: [], builtin_cards: [], efforts: {} };
   }
   await refreshCards();
+  loadTools();
   await migrateMemory();
   await refreshMemory();
-  if (!activeConv()) newConv();          // 上次停在新對話（或沒有對話）：從新對話開始
+  if (!activeConv()) newConv();
   renderAll();
   setInterval(healthLoop, 30000);
   healthLoop();

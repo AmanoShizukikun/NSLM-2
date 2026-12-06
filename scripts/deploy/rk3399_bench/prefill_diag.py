@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""decode 靜態圖會不會拖慢 prefill（板子上只需要 numpy＋onnxruntime）。
-
-    taskset -c 4,5 python3 prefill_diag.py A0-int8-shared
-
-先把模型的 .data 檔讀過一次（page cache 是熱的），每種設定在獨立子程序量 prefill 64／512，取 3 次中最好的一次：
-  single          ：只有 prefill session（＝measure.py 的 +nodecode）
-  single+memmap   ：只有 prefill session，embedding／Engram 表用共用的 np.memmap
-  two             ：prefill＋decode 兩個 session，查表權重各自載入
-  two+memmap      ：兩個 session＋共用查表權重（＝OrtEngine 與 measure.py 的 decode 圖模式）
-以上都開 spinning（同 measure.py --spin）；另外量 single nospin 與 two+memmap nospin。
-"""
 import json
 import statistics
 import subprocess
@@ -61,7 +50,7 @@ def main() -> int:
         print(json.dumps(one(Path(d), two == "1", memmap == "1", spin == "1")))
         return 0
     d = HERE / sys.argv[1]
-    for f in sorted(d.glob("*.data")):                        # page cache 預熱
+    for f in sorted(d.glob("*.data")):
         with open(f, "rb") as fh:
             while fh.read(1 << 24):
                 pass

@@ -1,0 +1,14 @@
+total_tokens: 1.5e10
+tokens_per_step: 262144
+micro_batch_rows: 1
+seed: 20261125
+precision: bf16
+gradient_checkpointing: false
+ce_chunk: 2048
+optimizer: {name: muon, lr: 1.5e-3, muon_lr: 3.0e-3, momentum: 0.95, betas: [0.9, 0.95], eps: 1.0e-8, weight_decay: 0.1}
+schedule: {warmup_steps: 1000, decay_fraction: 0.5, min_lr_ratio: 0.0, decay_shape: linear}
+grad_clip: 1.0
+log_every: 20
+eval_every: 1000
+checkpoint_every: 500
+keep_last: 3

@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""RK3399 板上量測（只需要 python3、numpy、onnxruntime；不需要 torch 或本專案程式）。
-
-    taskset -c 4,5 python3 measure.py --threads 2                       # 兩顆 A72；量 manifest 裡的所有模型
-    taskset -c 4,5 python3 measure.py --only A0-int8-shared A6-int8-shared
-    taskset -c 4,5 python3 measure.py --prefill-chunk 0                 # 0＝prefill 一次餵整段（舊行為，看峰值記憶體）
-
-- 每個模型在獨立子程序中量測，避免前一個模型的記憶體影響後一個。
-- KV 格式讀模型資料夾的 ns_export.json：shared＝IOBinding 綁同一塊預配置緩衝（就地更新）；沒有這個檔＝concat（舊匯出）。
-- 有 decode.onnx（單 token 靜態圖）時 decode 用它（--decode-graph auto）；--decode-graph both 每個模型兩種都量。
-- decode 速度用「每步延遲的中位數」換算，比總時間平均更不受偶發排程影響；另外記 p95。
-- --rounds 2：第二輪反向順序，取每個模型較好的一輪，降低溫度與順序造成的偏差；每個模型開始前等 CPU 降溫。
-結果寫到 results_<host>_t<threads>.json 與 .md。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -39,7 +25,7 @@ def _status_kb(field: str) -> int:
 def _rss_mb() -> float:
     if os.path.exists("/proc/self/status"):
         return _status_kb("VmRSS") / 1024
-    try:  # Windows／macOS 測試用
+    try:
         import psutil
         return psutil.Process().memory_info().rss / 2**20
     except ImportError:
@@ -59,8 +45,6 @@ def read_meta(model_dir: Path) -> dict:
 
 
 def shared_initializers(model_dir: Path, meta: dict):
-    """ns_export.json 的 shared_initializers（embedding、Engram 表）：唯讀 memmap 一份，給 prefill 與 decode 兩個 session
-    共用（與 nslm.runtime.OrtEngine 相同；查到的列才載入）。"""
     import numpy as np
     import onnxruntime as ort
     arrays, ovs = [], {}
@@ -73,9 +57,6 @@ def shared_initializers(model_dir: Path, meta: dict):
 
 
 class Runner:
-    """concat：整份狀態當輸入、取回新的一份。shared：KV 緩衝同時綁成輸入與輸出（GroupQueryAttention 就地寫入）。
-    dec_sess（decode.onnx，單 token 靜態圖）：T＝1 的步驟改用它；綁定預先建好，每步只改 input_ids／total_len 的內容。"""
-
     def __init__(self, sess, model_dir: Path, max_len: int, chunk: int, dec_sess=None):
         import numpy as np
         import onnxruntime as ort
@@ -83,10 +64,10 @@ class Runner:
         self.meta = read_meta(model_dir)
         self.kv = self.meta["kv"]
         self.inputs = [i for i in sess.get_inputs() if i.name.startswith("in.")]
-        self.feed_total = any(i.name == "total_len" for i in sess.get_inputs())   # 有局部層的 concat 圖也要位置
+        self.feed_total = any(i.name == "total_len" for i in sess.get_inputs())
         self.vocab = sess.get_outputs()[0].shape[-1]
         if dec_sess is not None:
-            max_len = int(self.meta["decode"]["max_len"])          # 靜態圖的 KV 緩衝長度是固定的
+            max_len = int(self.meta["decode"]["max_len"])
         if self.kv == "shared":
             self.io = sess.io_binding()
             self.logits = np.zeros((1, self.vocab), dtype=np.float32)
@@ -97,7 +78,6 @@ class Runner:
                 name = i.name[3:]
                 shape = [max_len if isinstance(d, str) else d for d in i.shape]
                 dt = np.int64 if "int64" in i.type else np.float32
-                # 有動態維度的才是會長大的全域 KV（就地更新）；局部層（attn_window）的 KV 固定 W−1 個位置，當小狀態輪流
                 if name.startswith("past_") and any(isinstance(d, str) or d is None for d in i.shape):
                     arr = np.zeros(shape, dtype=dt)
                     self._keep.append(arr)
@@ -206,7 +186,7 @@ def measure_one(model_dir: str, threads: int, prefills, contexts, decode: int, c
     r = Runner(sess, Path(model_dir), max_len, chunk, dec_sess)
     out["kv"] = r.kv
     rng = np.random.default_rng(0)
-    r.feed(rng.integers(64, 30000, (1, 8), dtype=np.int64))  # 暖機
+    r.feed(rng.integers(64, 30000, (1, 8), dtype=np.int64))
     for p in prefills:
         r.reset()
         ids = rng.integers(64, 30000, (1, p), dtype=np.int64)
@@ -275,7 +255,7 @@ def main() -> int:
     root = Path(args.dir)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     models = [n for n in manifest if (not args.only or n in args.only) and (root / n / "model.onnx").exists()]
-    names, entries = [], {}           # 量測名稱 → (模型資料夾, 是否用 decode 圖)
+    names, entries = [], {}
     for n in models:
         has_dec = "decode" in read_meta(root / n)
         modes = [(n, args.decode_graph != "off")]
@@ -299,7 +279,7 @@ def main() -> int:
         if os.path.exists(path):
             info[path] = open(path).read().strip()
     stem = f"results_{host}_t{args.threads}{('_' + args.tag) if args.tag else ''}"
-    partial = root / f"{stem}.partial.jsonl"  # 每量完一組就寫一行；板子中途重開也留得下已完成的部分
+    partial = root / f"{stem}.partial.jsonl"
     partial.write_text(json.dumps({"env": info}, ensure_ascii=False) + "\n")
     runs = {n: [] for n in names}
     for rnd in range(args.rounds):

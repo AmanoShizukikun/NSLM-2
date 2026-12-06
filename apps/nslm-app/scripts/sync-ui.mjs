@@ -1,7 +1,4 @@
-// 產生應用程式的前端（ui/）：介面只有一份——scripts/deploy/nslm_server_ui.html（開發板的網頁介面，桌面 WebUI 的精簡版）
-// 與 webui/static 的樣式表、圖檔。這裡把它們複製過來，並在主程式前面插入 host.js（把連線與儲存換成 Rust 核心）。
-// 改介面請改原本那幾個檔，不要改 ui/（每次建置都會重新產生）。
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,7 +21,11 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, "static"), { recursive: true });
 writeFileSync(join(out, "index.html"), page.replace(MARK, '<script src="/host.js"></script>'));
 copyFileSync(join(app, "ui-src", "host.js"), join(out, "host.js"));
-for (const f of ["style.css", "logo.png", "logo-256.png", "avatar.png"]) {
+for (const f of ["style.css", "stage.js", "stage-live2d.js", "stage-3d.js", "caption.js", "logo.png", "logo-256.png", "avatar.png"]) {
   copyFileSync(join(repo, "webui", "static", f), join(out, "static", f));
 }
-console.log(`ui/ 已更新（${out}）`);
+cpSync(join(repo, "webui", "static", "stage3d"), join(out, "static", "stage3d"), { recursive: true });
+const stage = join(app, "stage-assets");
+const hasStage = existsSync(join(stage, "manifest.json"));
+if (hasStage) cpSync(stage, join(out, "stage"), { recursive: true });
+console.log(`ui/ 已更新（${out}）${hasStage ? "，含角色舞台的模型檔" : "；沒有 stage-assets/：Live2D／3D 舞台會改用頭像"}`);

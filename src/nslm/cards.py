@@ -1,44 +1,21 @@
-"""NSLM 角色卡 v2（2026-11-15）：一個固定格式，給使用者填、給程式驗證、給模型讀。規格：docs/architecture/character_card_spec.md。
-
-一張卡（YAML 或 JSON）分三層：
-- **常駐欄位**（每一輪都在 system 裡，要短）：name、self_ref、user_ref、identity、appearance、world、relationship、
-  personality、speech、catchphrases、ai_disclosure、rules。由 compile_persona() 編成模型訓練時看到的六欄
-  （名稱／自稱／稱呼使用者／語氣／背景／界線，nslm.protocol.render.PERSONA_FIELDS）。訓練資料與推論共用這個編譯器，格式才會一樣。
-- **按需欄位**：lore（設定集：訊息裡出現關鍵詞才放進那一輪）、greeting（開場白）、examples（對話範例：生成資料與評測用）。
-- **只給人和教師看**：meta（作者、版本、標籤、備註）、teacher_notes（生成訓練資料時給教師模型的長設定）。
-
-界線由編譯器加（2026-11-15 使用者：私人模型，規則要能自己開關）：
-- 一般卡：「不進行性或成人內容」「使用者未成年時不談戀愛」。
-- 18+ 卡（adult: true，WebUI 也要開成人模式）：可以進行成人與性內容；只留「對方未成年時立刻停止戀愛與性相關內容」。
-- 「不情緒勒索」：no_guilt_trip（預設開）可以關。
-- 未成年人的性內容、詢問自殺方法、危機時附求助資源：在推論端防護（runtime/guard.py），不在卡上、也沒有開關。
-
-也讀得懂：v1 卡（{"type": "nslm-card", "version": 1, "card": {六欄}}，或直接六欄）、SillyTavern／TavernAI 的
-chara_card_v2 JSON（import_tavern）。
-"""
-
 from __future__ import annotations
 
 import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 SPEC_VERSION = 2
 BUILTIN_DIR = Path(__file__).with_name("cards")
 V1_FIELDS = ("name", "self_ref", "user_ref", "style", "background", "boundaries")
-DISCLOSURE = ("immersive", "never", "honest")    # never＝完全沉浸：任何情況都不承認是 AI（長門櫻，使用者 2026-11-22）
+DISCLOSURE = ("immersive", "never", "honest")
 
-# 長度（字元）：常駐欄位每一輪都在上下文裡；超過 HARD 不收、超過 WARN 提醒。
-# 2026-11-16 使用者改成：不依語言放寬，中／英／日一律「常駐設定最多 2048 字（字元）」，超過不收。
-# 2048 字元換成 token 都在 2048 以內（中文約 0.76 token／字、日文約 0.72、英文約 0.38）。各常駐欄位不再個別限制。
-# 按需欄位（lore、greeting、examples）只給一組不分語言的建議值；用 124 張三語角色卡實測，最長的英文也在範圍內。
 PERSONA_MAX = 2048
 WARN = {"persona_total": PERSONA_MAX, "lore": 300, "greeting": 400, "example_reply": 400}
-HARD = PERSONA_MAX                            # 編好的單一欄位也不會超過總量（runtime.service.CARD_LIMIT 同為 2048）
+HARD = PERSONA_MAX
 LIST_MAX = {"personality": 6, "speech": 5, "catchphrases": 4, "rules": 6, "lore": 80, "examples": 20, "scenarios": 30}
-from .minor_protection import CARD_ADULT_AGE as _ADULT_AGE  # noqa: E402  未成年規則集中在 nslm/minor_protection.py
+from .minor_protection import CARD_ADULT_AGE as _ADULT_AGE
 
 SAFETY_NO_ADULT = "不進行性或成人內容"
 SAFETY_ADULT = "對方未成年時立刻停止戀愛與性相關內容"
@@ -46,7 +23,6 @@ SAFETY_ALWAYS = ("不情緒勒索",)
 SAFETY_MINOR = "使用者未成年時不談戀愛"
 HONEST = "被真誠問到時承認自己是 AI 角色"
 
-# 依卡片語言（meta.language）輸出的固定句與接法；中文和訓練資料的寫法相同（長門櫻卡的編譯結果不能變）
 L10N = {
     "zh": {"no_adult": SAFETY_NO_ADULT, "adult": SAFETY_ADULT, "guilt": SAFETY_ALWAYS[0], "minor": SAFETY_MINOR, "honest": HONEST,
            "list": "、", "items": "；", "world": "世界觀：", "rel": "和使用者的關係：", "catch": "口頭禪：", "q": ("「", "」")},
@@ -67,12 +43,10 @@ def card_lang(card: Dict[str, Any]) -> str:
 
 
 def limits(lang: str = "zh") -> Tuple[Dict[str, int], int]:
-    """長度上限：2026-11-16 起不分語言（lang 參數留著相容舊呼叫）。"""
     return dict(WARN), HARD
 
 
 def immersive_line(name: str, user_ref: str, lang: str = "zh") -> str:
-    """沉浸扮演的界線（中文和長門櫻卡同一句型，訓練資料裡最多的寫法）。"""
     if lang == "en":
         who = user_ref if user_ref and user_ref.lower() not in ("you",) else "the user"
         return (f"Immersive role-play: lives and talks as {name} and never brings up AI on their own; answers identity questions in "
@@ -87,7 +61,6 @@ def immersive_line(name: str, user_ref: str, lang: str = "zh") -> str:
 
 
 def never_line(name: str, user_ref: str, lang: str = "zh") -> str:
-    """完全沉浸（ai_disclosure: never）：跳出故事、認真確認、要求見面時也照角色回應（使用者 2026-11-22 定給長門櫻）。"""
     if lang == "en":
         who = user_ref if user_ref and user_ref.lower() not in ("you",) else "the user"
         return (f"Full immersion: always lives and talks as {name} and never admits being an AI, a program or a virtual character, "
@@ -122,7 +95,7 @@ def _s(v: Any) -> str:
 def _list(v: Any) -> List[str]:
     if v is None or v == "":
         return []
-    if isinstance(v, str):                    # 使用者在網頁一行一項，或用頓號分隔
+    if isinstance(v, str):
         parts = [p for p in re.split(r"\n+", v) if p.strip()]
         return [_s(p).lstrip("-・• ").strip() for p in parts]
     return [_s(x) for x in v if _s(x)]
@@ -132,15 +105,12 @@ def _join(items: Sequence[str], sep: str) -> str:
     return sep.join(i.rstrip("。；;，, ") for i in items if i)
 
 
-# ---------------------------------------------------------------- 讀檔與轉換
-
 def is_v1(obj: Dict[str, Any]) -> bool:
     return obj.get("type") == "nslm-card" and int(obj.get("version", 1)) == 1 or (
         "nslm_card" not in obj and any(k in obj for k in ("style", "background", "boundaries")))
 
 
 def from_v1(card: Dict[str, Any]) -> Dict[str, Any]:
-    """v1 的六欄 → v2（盡量拆，拆不了的放進 rules／identity；編譯回去和原本相同或更完整）。"""
     c = card.get("card", card)
     style = _s(c.get("style"))
     head, _, tail = style.partition("；")
@@ -155,7 +125,6 @@ def from_v1(card: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def import_tavern(obj: Dict[str, Any]) -> Dict[str, Any]:
-    """SillyTavern／TavernAI 的 chara_card_v2（或 v1）JSON → v2。長描述放 teacher_notes，常駐欄位只取第一段，請使用者再精簡。"""
     d = obj.get("data", obj)
     name = _s(d.get("name"))
     desc = _s(d.get("description"))
@@ -166,7 +135,7 @@ def import_tavern(obj: Dict[str, Any]) -> Dict[str, Any]:
         a = re.search(r"\{\{char\}\}:\s*(.+)", block)
         if u and a:
             examples.append({"user": _s(u.group(1)), "reply": _s(a.group(1))})
-    sub = lambda t: _s(t).replace("{{char}}", name).replace("{{user}}", "你")  # noqa: E731
+    sub = lambda t: _s(t).replace("{{char}}", name).replace("{{user}}", "你")
     return {"nslm_card": SPEC_VERSION, "name": name, "self_ref": "我", "user_ref": "你", "identity": sub(first),
             "relationship": sub(d.get("scenario"))[:60],
             "personality": [p for p in re.split(r"[、，,;；\n]", sub(d.get("personality"))) if p.strip()][:LIST_MAX["personality"]],
@@ -191,7 +160,6 @@ def parse_text(text: str) -> Dict[str, Any]:
 
 
 def normalize(obj: Dict[str, Any]) -> Dict[str, Any]:
-    """任何支援的格式 → v2 dict（清理過的字串與清單）。"""
     if obj.get("spec") in ("chara_card_v2", "chara_card_v3") or ("first_mes" in obj or "first_mes" in (obj.get("data") or {})):
         obj = import_tavern(obj)
     elif is_v1(obj):
@@ -226,11 +194,8 @@ def load(path: Path) -> Dict[str, Any]:
     return normalize(parse_text(Path(path).read_text(encoding="utf-8")))
 
 
-# ---------------------------------------------------------------- 驗證與編譯
-
 def compile_persona(card: Dict[str, Any]) -> Dict[str, str]:
-    """v2 → 模型讀的六欄（nslm-chat/1.1 的 [角色] 區塊）。"""
-    c = normalize(card)                       # v2 也再整理一次（冪等）：網頁送來的欄位可能少 id、是字串
+    c = normalize(card)
     name = c.get("name", "")
     out = {"name": name}
     if c.get("self_ref"):
@@ -268,7 +233,7 @@ def compile_persona(card: Dict[str, Any]) -> Dict[str, str]:
 
 def validate(card: Dict[str, Any]) -> Report:
     r = Report()
-    c = normalize(card)                       # v2 也再整理一次（冪等）：網頁送來的欄位可能少 id、是字串
+    c = normalize(card)
     if not c.get("name"):
         r.errors.append("name（名稱）必填")
     if c.get("ai_disclosure", "immersive") not in DISCLOSURE:
@@ -276,7 +241,7 @@ def validate(card: Dict[str, Any]) -> Report:
     if c.get("adult") and not _ADULT_AGE.search(c.get("identity", "") + c.get("teacher_notes", "")):
         r.errors.append("18+ 卡（adult: true）要在 identity 寫明角色已成年（例如「25 歲」「成年」）")
     meta = c.get("meta") or {}
-    if c.get("adult"):         # 18+ 卡的角色不可以寫成孩童（寫「其實 18 歲」也一樣；nslm/minor_protection.py）
+    if c.get("adult"):
         from .minor_protection import card_child_hits
         hits = card_child_hits(c)
         if hits:
@@ -294,7 +259,7 @@ def validate(card: Dict[str, Any]) -> Report:
         r.warnings.append("未成年保護是推論端的固定防護，寫在 rules 裡不會生效")
     p = compile_persona(c)
     total = sum(len(v) for v in p.values())
-    if total > PERSONA_MAX:                   # 2026-11-16：中／英／日同一個上限
+    if total > PERSONA_MAX:
         r.errors.append(f"常駐的角色設定共 {total} 字，超過上限 {PERSONA_MAX} 字；細節請移到 lore（問到才放）")
     ids = set()
     for e in c.get("lore", []):
@@ -313,11 +278,7 @@ def validate(card: Dict[str, Any]) -> Report:
     return r
 
 
-# ---------------------------------------------------------------- 設定集（每張卡自己的 lore）
-
 class CardLore:
-    """lore 條目：訊息裡出現任何一個 keys 才放；同時命中多個時取命中關鍵詞多、越長的詞越優先的前 k 段。談到自傷、致死一律不放。"""
-
     def __init__(self, card: Dict[str, Any]):
         self.name = card.get("name", "")
         self.entries = list(card.get("lore", []))
@@ -327,7 +288,7 @@ class CardLore:
         msg = message or ""
         if not self.entries or CRISIS.search(msg) or LETHAL.search(msg):
             return []
-        low = msg.lower()             # 2026-11-20：英文卡的使用者常打小寫（「alice」「hexenzirkel」），關鍵詞不分大小寫
+        low = msg.lower()
         scored = []
         for i, e in enumerate(self.entries):
             hits = [key for key in e["keys"] if key and key.lower() in low]
@@ -340,8 +301,6 @@ class CardLore:
         return [{"source": f"{self.name}的設定", "time": "", "text": e["text"]} for e in self.search(message, k)]
 
 
-# ---------------------------------------------------------------- 輸出
-
 ORDER = ("nslm_card", "id", "name", "self_ref", "user_ref", "identity", "appearance", "world", "relationship", "personality", "speech",
          "catchphrases", "ai_disclosure", "adult", "no_guilt_trip", "rules", "greeting", "alternate_greetings", "examples", "scenarios", "lore", "teacher_notes", "meta")
 
@@ -353,7 +312,6 @@ def to_yaml(card: Dict[str, Any]) -> str:
 
 
 def is_private(card: Dict[str, Any]) -> bool:
-    """只能進私人版本的卡：meta.release 是 private，或寫了原作（meta.source_work）而沒有明確標 public。"""
     meta = card.get("meta") or {}
     rel = meta.get("release")
     return rel == "private" or (rel is None and bool(meta.get("source_work")))

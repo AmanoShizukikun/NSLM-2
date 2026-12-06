@@ -1,15 +1,13 @@
-"""測試共用：建一個極小的 BBPE tokenizer（控制 token 固定在 ID 0–63），不依賴下載或大型資料，也不需要 pytest。"""
-
 import functools
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers  # noqa: E402
-from transformers import PreTrainedTokenizerFast  # noqa: E402
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+from transformers import PreTrainedTokenizerFast
 
-from nslm.protocol import CONTROL_TOKENS, build_chat_template  # noqa: E402
+from nslm.protocol import CONTROL_TOKENS, build_chat_template
 
 QWEN2_REGEX = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
                r"|\s*[\r\n]+|\s+(?!\S)|\s+")

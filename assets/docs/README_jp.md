@@ -17,18 +17,22 @@
 - **同じ画面を 4 つの形で**：デスクトップ WebUI、推論サーバーの Web ページ、Windows アプリ、Android アプリ。
 
 ## 現在の状況
-- 開発中です。**重みはまだ公開していません**。最新の対話モデル（r4）は、モデル単体では公開のための安全基準に達していません。
-- 新しいベースモデル **Base2**（ローカル:グローバル注意と Muon）を学習中です。
+- **正式版の対話モデル NSLM-2-90M-1206 を公開しました**（2026-12-06）：[safetensors](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206)、[GGUF](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-GGUF)、[ONNX](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-ONNX)。ロールプレイ、適応的な思考（推論強度 低／中／高／最高）、「考える → ツールを呼ぶ → 結果を見て考える → 返答」の順のツール呼び出しに対応します。アプリと WebUI の「モデルのダウンロード」から直接ダウンロードできます。
+- 9,000 万パラメータの限界：**事実をよく間違えます**（正しい Wikipedia の記事を見つけても読み違えることがあります）。調べものには使わないでください。モデル単体では安全上重要な問題の 81% に合格します。公開して使う場合は、このリポジトリの実行環境（アプリ、WebUI、推論サーバーはすべて保護機能を内蔵し、保護込みで 100%）を使ってください。詳しくは[モデルカード](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206)を参照してください。
+- 事前学習モデル **NSLM-2-90M-Base**（ローカル:グローバル注意と Muon）も [Hugging Face](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-Base) で公開しています（事前学習のみで、対話モデルではありません）。
 - 旧世代（v1 アーキテクチャ、NS-LM 1.x）は [Nagato-Sakura-Language-Model](https://github.com/AmanoShizukikun/Nagato-Sakura-Language-Model) にあります。モデルに互換性はありません。
 
 ![preview](../preview/2.0.0-dev.jpg)
 
 ## モデル一覧
+正式版の対話モデルには公開日（`-MMDD`）が付き、GGUF 版と ONNX 版はさらに `-GGUF`、`-ONNX` が付きます。
+
 | モデル | 種類 | コンテキスト長 | 規模 | 状態 |
 |---|---|---|---|---|
-| NSLM-2-90M | Chat | 2048 | 90M | 開発中（r4）、未公開 |
-| NSLM-2-90M-Base | Base | 2048 | 90M | 完了、未公開 |
-| NSLM-2-90M-Base2 | Base | 学習時 32768 → 65536 | 90M | 学習中 |
+| NSLM-2-90M-1206 | Chat | 65536 | 90M | 正式版：[safetensors](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206)（FP32）、[GGUF](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-GGUF)（F16、Q8_0）、[ONNX](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-ONNX)（int8、FP32） |
+| NSLM-2-90M-Base | Base | 学習時 32768 → 65536 | 90M | [Hugging Face](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-Base) で公開（FP32 safetensors） |
+| NSLM-2-90M-1112 | Chat | 2048 | 90M | 旧版（Base-1112 から微調整）、比較用 |
+| NSLM-2-90M-Base-1112 | Base | 2048 | 90M | 旧版の事前学習モデル |
 
 ## クイックスタート
 Python 3.11 以上と、GPU に合った PyTorch（https://pytorch.org/）を入れてから実行します。
@@ -37,11 +41,13 @@ git clone https://github.com/AmanoShizukikun/NSLM-2.git
 cd NSLM-2
 pip install -r requirements.txt
 python -m pytest tests
+hf download AmanoShizukikun/NSLM-2-90M-1206 --local-dir models/NSLM-2-90M-1206
 ```
+WebUI やアプリの「設定 › モデルのダウンロード」からもダウンロードできます。
 
 ### 推論
 ```shell
-python inference.py --model モデルのフォルダ                       # 対話モード
+python inference.py --model models/NSLM-2-90M-1206                # 対話モード
 python scripts/deploy/export_onnx.py --model モデルのフォルダ      # int8 ONNX を書き出す → <モデル>/onnx-int8
 python inference.py --model モデルのフォルダ/onnx-int8             # ONNX Runtime で推論
 python webui/app.py                                               # デスクトップ WebUI（http://127.0.0.1:7860）
@@ -50,7 +56,7 @@ python scripts/deploy/nslm_server.py --model モデルのフォルダ/onnx-int8 
 推論サーバーは Python と ONNX Runtime だけで動きます。`/` で Web ページを、OpenAI および llama.cpp 互換の API（`/v1/chat/completions`、`/v1/models`、`/completion`、`/props`、`/health`）を提供します。推論時の保護（未成年者の保護、自傷に関する相談窓口の案内）は常に有効です。
 
 ### アプリ（Windows／Android）
-`apps/nslm-app` は Tauri 2 のアプリで、コアは Rust です。現在は推論サーバーに接続して使います。端末上での推論、モデルのダウンロードページ、音声通話とビデオ通話は開発中です。ビルド方法は [apps/nslm-app/README.md](../../apps/nslm-app/README.md)（中国語）を参照してください。
+`apps/nslm-app` は Tauri 2 のアプリで、コアは Rust です。端末上で推論でき（ONNX は CPU でスマートフォンでも動作、GGUF は Windows で llama.cpp により CPU・独立 GPU・内蔵 GPU で動作、PyTorch safetensors にも対応）、推論サーバーにも接続できます。Hugging Face からのモデルのダウンロード、音声通話とビデオ通話もあります。ビルド方法は [apps/nslm-app/README.md](../../apps/nslm-app/README.md)（中国語）を参照してください。
 
 ### 学習
 ```shell

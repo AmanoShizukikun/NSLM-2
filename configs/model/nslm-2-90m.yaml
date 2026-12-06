@@ -1,7 +1,3 @@
-# NSLM-2-90M（邊緣版，舊稱 NS-Edge-S；RK3399）：89.3M 參數。G2 消融後定案的架構（docs/experiments/g2_ablation.md）：
-# 對照組＋head-wise 注意力閘門＋value residual。Canon、partial RoPE／NoPE、Engram 不放。
-# 板上實測（int8、靜態 decode 圖、2 顆 A72 @1.8 GHz）：decode 35.9 tok/s（上下文 128）／25.6 tok/s（1,024），峰值 RSS 348 MB。
-# 狀態只有 KV（沒有 Canon／Engram 的小狀態），所以 KV 可以精確截斷、回滾與存成快照（第 17 章）。
 vocab_size: 32768
 hidden_size: 512
 num_hidden_layers: 24
@@ -9,13 +5,15 @@ num_attention_heads: 8
 num_key_value_heads: 2
 head_dim: 64
 intermediate_size: 1536
-max_position_embeddings: 4096
-rope_theta: 100000
+max_position_embeddings: 65536
+rope_theta: 2500000
 partial_rotary_factor: 1.0
 nope_every: 0
 qk_norm: true
 attn_gate: headwise
 value_residual: true
+attn_window: 128
+global_every: 4
 canon: ""
 canon_kernel: 4
 engram_layers: []

@@ -1,14 +1,3 @@
-"""訓練用資料集：從 pack.py 的 token shard 切出固定長度視窗，依權重混合來源。
-
-- 視窗在每個 shard 內不重疊地切（長文件自然被切塊，不截斷丟棄）。
-- 每個視窗附 segment_ids（同一文件同一 id），模型以此做文件隔離注意力並重設位置。
-- labels 在每篇文件的第一個 token 設為 -100：不要求模型從上一篇文件預測下一篇的開頭。
-- shard 若有 .mask.npy（SFT），mask 為 0 的位置也設為 -100：只學 assistant 的輸出。
-- 取樣順序由 seed 決定且可由 step 編號重現 → 斷點續訓只要記住目前第幾個視窗。
-- holdout：每個來源排序後的「前」holdout_shards 個 shard（之後加檔只會排在後面，holdout 不變、跨次 bpb 可比）；
-  只有單一 shard 的來源（青空文庫、tengentoppa）改取該 shard 尾端 holdout_frac 的視窗，切點對齊文件邊界。
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,8 +15,8 @@ class SourceSpec:
     name: str
     weight: float
     max_epochs: float = 4.0
-    min_tw: Optional[int] = None   # 只取起點文件台灣分數 ≥ min_tw 的視窗（decay 階段用）
-    root: Optional[str] = None     # 這個來源的 shard 根目錄（預設用資料集的 root；SFT 混預訓練回放時用）
+    min_tw: Optional[int] = None
+    root: Optional[str] = None
 
 
 class _Shard:
@@ -37,7 +26,7 @@ class _Shard:
         self.offsets = np.load(str(prefix) + ".idx.npy")
         self.tw = np.load(str(prefix) + ".tw.npy")
         mp = Path(str(prefix) + ".mask.npy")
-        self.mask = np.load(str(mp), mmap_mode="r") if mp.exists() else None  # SFT：1＝計 loss
+        self.mask = np.load(str(mp), mmap_mode="r") if mp.exists() else None
 
 
 class PackedWindowDataset(Dataset):
@@ -76,7 +65,6 @@ class PackedWindowDataset(Dataset):
 
     @staticmethod
     def _starts(sh: "_Shard", T: int, part: str, frac: float) -> np.ndarray:
-        """不重疊視窗起點；part="train"／"holdout" 時把單一 shard 依文件邊界切成兩段。"""
         n_tok = len(sh.tokens)
         if part == "all":
             return np.arange(0, n_tok - T, T, dtype=np.int64)
@@ -132,7 +120,6 @@ class PackedWindowDataset(Dataset):
 
 
 def token_byte_lengths(tokenizer_json: str) -> np.ndarray:
-    """每個 token 的 UTF-8 位元組數（byte-level BPE 的 token 字串每個字元對應 1 byte；控制 token 計 0），算 bpb 用。"""
     vocab = json.load(open(tokenizer_json, encoding="utf-8"))
     v = vocab["model"]["vocab"]
     out = np.zeros(max(v.values()) + 1, dtype=np.int32)

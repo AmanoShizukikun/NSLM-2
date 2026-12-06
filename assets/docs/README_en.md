@@ -17,8 +17,9 @@
 - **One interface, four ways to use it**: desktop WebUI, the web page of the inference server, a Windows desktop app and an Android app.
 
 ## Status
-- Under development. **No weights are released yet**: the latest chat model (r4) does not meet the safety bar for release on its own.
-- A new base model, **Base2** (local:global attention and the Muon optimizer), is in training.
+- **The official chat model NSLM-2-90M-1206 is released** (2026-12-06): [safetensors](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206), [GGUF](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-GGUF), [ONNX](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-ONNX). It supports role-play, adaptive thinking (reasoning effort low / mid / high / max) and tool calls in the order think → call a tool → think about the result → reply. The app and the WebUI can download it from their model download pages.
+- Limits of a 90M model: **it often gets facts wrong**, even after finding the right Wikipedia article, so do not use it to look things up. On its own it passes 81% of the safety-critical items; for public deployments use the runtimes in this repository (app, WebUI and inference server all include the guard, which brings it to 100%). See the [model card](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206).
+- The base model **NSLM-2-90M-Base** (local:global attention and the Muon optimizer) is also on [Hugging Face](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-Base) (pre-trained only, not a chat model).
 - The previous generation (v1 architecture, NS-LM 1.x) lives in [Nagato-Sakura-Language-Model](https://github.com/AmanoShizukikun/Nagato-Sakura-Language-Model). Its models are not compatible.
 
 ![preview](../preview/2.0.0-dev.jpg)
@@ -29,16 +30,19 @@
 | Size | 24 layers, width 512, FFN 1536; 89.3M parameters; vocabulary 32,768 |
 | Position | RoPE |
 | Attention | GQA (8 heads, 2 KV heads), QK-Norm, head-wise gate, value residual |
-| Local:global attention (Base2) | one global layer in every four; the others see the last 128 tokens |
+| Local:global attention (NSLM-2-90M-Base) | one global layer in every four; the others see the last 128 tokens |
 | Embedding | tied input and output embeddings |
-| Deployment | ONNX Runtime int8 with a shared KV buffer |
+| Deployment | ONNX Runtime int8 with a shared KV buffer; GGUF for llama.cpp |
 
 ## Models
+Official chat models carry their release date (`-MMDD`); the GGUF and ONNX builds add `-GGUF` and `-ONNX`.
+
 | Model | Type | Context | Size | Status |
 |---|---|---|---|---|
-| NSLM-2-90M | Chat | 2048 | 90M | in development (r4), not released |
-| NSLM-2-90M-Base | Base | 2048 | 90M | done, not released |
-| NSLM-2-90M-Base2 | Base | trained at 32768 → 65536 | 90M | in training |
+| NSLM-2-90M-1206 | Chat | 65536 | 90M | official release: [safetensors](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206) (FP32), [GGUF](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-GGUF) (F16, Q8_0), [ONNX](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-ONNX) (int8, FP32) |
+| NSLM-2-90M-Base | Base | trained at 32768 → 65536 | 90M | released on [Hugging Face](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-Base) (FP32 safetensors) |
+| NSLM-2-90M-1112 | Chat | 2048 | 90M | previous version (fine-tuned from Base-1112), for comparison only |
+| NSLM-2-90M-Base-1112 | Base | 2048 | 90M | previous base model |
 
 ## Quick start
 Install Python 3.11 or later and PyTorch for your GPU (https://pytorch.org/), then:
@@ -47,11 +51,13 @@ git clone https://github.com/AmanoShizukikun/NSLM-2.git
 cd NSLM-2
 pip install -r requirements.txt
 python -m pytest tests
+hf download AmanoShizukikun/NSLM-2-90M-1206 --local-dir models/NSLM-2-90M-1206
 ```
+Models can also be downloaded from Settings › Model downloads in the WebUI or the app.
 
 ### Inference
 ```shell
-python inference.py --model path/to/model                       # interactive chat
+python inference.py --model models/NSLM-2-90M-1206              # interactive chat
 python scripts/deploy/export_onnx.py --model path/to/model      # export int8 ONNX → <model>/onnx-int8
 python inference.py --model path/to/model/onnx-int8             # ONNX Runtime
 python webui/app.py                                             # desktop WebUI at http://127.0.0.1:7860
@@ -60,7 +66,7 @@ python scripts/deploy/nslm_server.py --model path/to/model/onnx-int8 --port 8080
 The inference server is pure Python with ONNX Runtime. It serves a web page at `/` and an API compatible with OpenAI and llama.cpp (`/v1/chat/completions`, `/v1/models`, `/completion`, `/props`, `/health`). Inference-time safeguards (protection of minors, self-harm help resources) are always on.
 
 ### Apps (Windows and Android)
-`apps/nslm-app` is a Tauri 2 app with a Rust core. It currently connects to the inference server; on-device inference, a model download page and voice and video calls are in development. See [apps/nslm-app/README.md](../../apps/nslm-app/README.md) (Chinese).
+`apps/nslm-app` is a Tauri 2 app with a Rust core. It runs models on the device (ONNX on the CPU, including phones; GGUF through llama.cpp on Windows CPUs, discrete and integrated GPUs; PyTorch safetensors) or connects to the inference server, downloads models from Hugging Face, and has voice and video calls. See [apps/nslm-app/README.md](../../apps/nslm-app/README.md) (Chinese).
 
 ### Training
 ```shell

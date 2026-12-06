@@ -1,13 +1,3 @@
-"""訓練 NS-LM v3 tokenizer（byte-level BPE，Qwen2 切分正則，NFC），並跑第 5.3 節驗收。
-
-用法（倉庫根目錄）：
-    python scripts/data/train_tokenizer.py --profile zh3 --out models/tokenizer/bbpe32k-zh3
-    python scripts/data/train_tokenizer.py --profile zh --out models/tokenizer/bbpe32k-zh
-
-控制 token 固定在 ID 0–63（`nslm/protocol/special_tokens.py`）。教育部常用 4,808 字與日文常用漢字以
-「每字獨立一行、重複多次」的方式加進訓練語料，讓它們都能成為單一 token。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -18,17 +8,17 @@ import json
 import random
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List
 
 import pyarrow.parquet as pq
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from nslm.paths import DATA, REPO, RESULTS  # noqa: E402
-from nslm.protocol import CONTROL_TOKENS, build_chat_template  # noqa: E402
+from nslm.paths import DATA, REPO, RESULTS
+from nslm.protocol import CONTROL_TOKENS, build_chat_template
 
 QWEN2_REGEX = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
                r"|\s*[\r\n]+|\s+(?!\S)|\s+")
@@ -41,14 +31,14 @@ class Source:
     name: str
     lang: str
     paths: List[str]
-    kind: str            # parquet / jsonl / json
-    fields: List[str]    # 依序串接的欄位
-    budget: int          # 字元數
-    files_cap: int = 0   # 只抽前 N 個隨機檔案（0 = 不限）
+    kind: str
+    fields: List[str]
+    budget: int
+    files_cap: int = 0
 
 
 def _profile(name: str) -> List[Source]:
-    G = os.environ.get("NSLM_DATA_ROOT", "data")      # 原始語料的根目錄（底下是 raw/pretrain、raw/instruct）
+    G = os.environ.get("NSLM_DATA_ROOT", "data")
     zh = [
         Source("fineweb-zhtw", "zh", sorted(glob.glob(f"{G}/raw/pretrain/fineweb-zhtw/data/*.parquet")), "parquet", ["text"], 90_000_000, 8),
         Source("edu-qa", "zh", sorted(glob.glob(f"{G}/raw/instruct/fineweb-edu-chinese-qa/v2.2-parquet/fineweb-edu-chinese-sft-cleaned-V2.*.parquet")), "parquet",
@@ -100,7 +90,7 @@ def _iter_source(src: Source, rng: random.Random) -> Iterator[str]:
             rng.shuffle(data)
             for rec in data:
                 yield _join(rec, src.fields)
-        elif src.kind == "jsonarray":  # 巨大 JSON 陣列：隨機 seek 抽樣
+        elif src.kind == "jsonarray":
             sys.path.insert(0, str(REPO / "scripts" / "data"))
             from tokenizer_bench import sample_json_array
             for rec_text in sample_json_array(Path(p), 40000, rng):
@@ -152,10 +142,8 @@ def train_tokenizer(docs: List[str], vocab_size: int) -> Tokenizer:
     return tok
 
 
-# ----------------------------------------------------------------------------- 驗收
 def _holdouts(seed: int) -> Dict[str, List[str]]:
-    rng = random.Random(seed + 1)
-    G = os.environ.get("NSLM_DATA_ROOT", "data")      # 原始語料的根目錄（底下是 raw/pretrain、raw/instruct）
+    G = os.environ.get("NSLM_DATA_ROOT", "data")
     out: Dict[str, List[str]] = {}
     fw = sorted(glob.glob(f"{G}/raw/pretrain/fineweb-zhtw/data/*.parquet"))
     out["zh_web"] = [t[:MAX_DOC_CHARS] for t in pq.ParquetFile(fw[-1]).read_row_group(0, columns=["text"]).column("text").to_pylist()[:1500]]
@@ -180,8 +168,6 @@ def _holdouts(seed: int) -> Dict[str, List[str]]:
 
 REFERENCES = {"NS-v2-32k": REPO / "backup/NS-LM-v2.0.0/tokenizers/NS-v2-32k/tokenizer.json",
               "bench-BBPE-tri-32k": RESULTS / "tok_BBPE-tri-32k.json"}
-# 相對門檻：在同一份 held-out 上，與參考 tokenizer 中最好的那個相比（字/token 越高越好）
-# zh_edu 只要求 0.90×：參考的 bench-BBPE 只用教育問答訓練，是該領域的專門化 tokenizer（2026-11-08 決定，見計畫第 5.1 節）
 REL_TARGET = {"zh_web": 0.97, "zh_edu": 0.90, "zh_chat": 0.97, "ja": 0.92, "en": 0.92}
 
 

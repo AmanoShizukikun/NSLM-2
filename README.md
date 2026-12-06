@@ -17,24 +17,26 @@
 - **同一套介面，四種用法**：桌面 WebUI、開發板推理伺服器的網頁、Windows 桌面應用程式、Android 應用程式。
 
 ## 公告
-- 目前是研發中的版本，**權重尚未公開**：最新的對話模型（r4）只靠模型本身還達不到公開的安全門檻，公開前要先通過評測。
-- 新的預訓練模型 **Base2**（局部:全域注意力＋Muon）訓練中；它的對話版會支援自適應思考（推理強度 低／中／高／最高）。
+- **正式版對話模型 NSLM-2-90M-1206 已公開**（2026-12-06）：[safetensors](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206)、[GGUF](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-GGUF)、[ONNX](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-ONNX)。支援角色扮演、自適應思考（推理強度 低／中／高／最高），以及「思考 → 呼叫工具 → 看結果再想 → 回覆」的工具呼叫；應用程式與 WebUI 的「模型下載」可以直接下載。
+- 9 千萬參數的限制：**事實常答錯**（就算查到正確的維基百科條目也可能讀錯），不要拿來查資料；只靠模型時安全關鍵題通過 81%，公開部署請用這個倉庫的執行端（應用程式、WebUI、推理伺服器都內建防護，加上防護後 100%）。評測與限制見[模型卡](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206)。
+- 預訓練模型 **NSLM-2-90M-Base**（局部:全域注意力＋Muon）也公開在 [Hugging Face](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-Base)（只做過預訓練，不是對話模型）。
 - 舊版（v1 架構，NS-LM 1.x）在 [Nagato-Sakura-Language-Model](https://github.com/AmanoShizukikun/Nagato-Sakura-Language-Model)，兩邊的模型不相容。
 
 ## 近期變動
-### 2.0.0-dev (2026 年 11 月 23 日)
+### 2.0.0 (2026 年 12 月 6 日)
 ![preview](assets/preview/2.0.0-dev.jpg)
 ### 重要變更
-- 【重大】開發板推理伺服器的網頁重寫成桌面 WebUI 的精簡版，樣式與圖檔和桌面端共用。
-- 【重大】思考開關併入推理強度：關、低、中、高、最高。
+- 【重大】第一個公開的對話模型 NSLM-2-90M-1206，Hugging Face 分 safetensors、GGUF、ONNX 三個倉庫。
+- 【重大】應用程式可以在裝置上直接推理，不用伺服器：ONNX（CPU，手機也能跑）、GGUF（Windows 用 llama.cpp，CPU、獨顯、內顯隨時切換）、PyTorch safetensors（手機用 candle，電腦先轉成 GGUF）。
+- 【重大】工具呼叫（工具表 v4）：時間、計算、提醒、記憶檔、網路搜尋、知識庫；有風險的工具先問再做，另有斜線指令與 @ 來源。
 ### 新增功能
-- 【新增】NS-LM 應用程式（`apps/nslm-app`，Tauri 2＋Rust）：Windows 桌面版與 Android APK，第一階段連 NSLM 伺服器聊天。
-- 【新增】側邊欄收合成圖示列：LOGO 變成展開按鈕，保留新對話、臨時對話、搜尋、設定。
-- 【新增】上下文用量圓環分段顯示：角色卡與系統指示、記憶、對話。
-- 【新增】`assets/` 統一放置品牌圖檔、畫面截圖、版本預覽圖與其他語言的說明文件。
-- 【更新】新對話送出第一則訊息後才出現在對話列表。
+- 【新增】應用程式與 WebUI 的「模型下載」：內建 Hugging Face 上的模型清單，可續傳、逐檔比對 SHA-256。
+- 【新增】llama.cpp 的 nslm 架構（`apps/nslm-app/llama/nslm.patch`、`scripts/build-llama.ps1`）與 GGUF 匯出（`scripts/deploy/export_gguf.py`）；WebUI 有 GGUF 時可以用內建顯示卡（Vulkan）。
+- 【新增】推理伺服器的網頁也有工具流程（`/nslm/chat`）。
+- 【新增】應用程式的語音與視訊通話（角色舞台）。
 ### 已知問題
-- 應用程式還不能在裝置上直接推理（開發中），語音與視訊通話只有桌面 WebUI 有。
+- 事實常答錯；英文與日文明顯比中文弱。
+- Android 沒有 llama.cpp，手機只能用 ONNX 與 safetensors。
 - 英文與日文的說明文件比中文版簡略。
 
 [所有發行版本](assets/docs/Changelog.md)
@@ -52,23 +54,24 @@ NSLM-2 是 **Pre-Norm Decoder-only Transformer**，針對「小模型＋邊緣�
 | 規模 | 24 層、寬度 512、FFN 1536 | 89.3M 參數，詞表 32,768 |
 | 位置編碼 | RoPE | `rope_theta` 1e6 |
 | 注意力 | **GQA**（8 頭／2 KV 頭）＋QK-Norm＋head-wise 閘門＋value residual | ONNX 用共享 KV 緩衝，decode 不重新配置快取 |
-| 局部:全域注意力（Base2） | 每 4 層 1 層全域，其餘只看最近 128 個 token | 參數量不變；開發板上 4K 上下文解碼快 1.8 倍（[local_global_onnx.md](docs/experiments/local_global_onnx.md)） |
+| 局部:全域注意力（NSLM-2-90M-Base） | 每 4 層 1 層全域，其餘只看最近 128 個 token | 參數量不變；開發板上 4K 上下文解碼快 1.8 倍（[local_global_onnx.md](docs/experiments/local_global_onnx.md)） |
 | 詞嵌入 | Tied embedding | 輸入與輸出共用 |
 | Tokenizer | 32k byte-level BPE（`bbpe32k-zh3`） | 繁中優化，內含 chat template |
-| 聊天協定 | `nslm-chat/1.1` | 角色卡、思考、動作、表情、工具呼叫（記憶搜尋與儲存）、推理強度 |
-| 部署 | ONNX Runtime int8 | RK3399 實測見 [rk3399_board.md](docs/experiments/rk3399_board.md) |
+| 聊天協定 | `nslm-chat/1.1` | 角色卡、思考、動作、表情、工具呼叫、推理強度 |
+| 部署 | ONNX Runtime int8、GGUF（llama.cpp） | RK3399 實測見 [rk3399_board.md](docs/experiments/rk3399_board.md) |
 
 不採用的：Canon、partial RoPE／NoPE、Engram。架構參考的論文列在 [papers_reading_list.md](docs/architecture/papers_reading_list.md)。
 
 ## 模型列表
-命名方式：`<系列>-<參數量>`；預訓練模型加 `-Base`，對話版沒有後綴。
+命名方式：`<系列>-<參數量>`；預訓練模型加 `-Base`，正式版對話模型加發布日期（`-MMDD`），GGUF 與 ONNX 版再加 `-GGUF`、`-ONNX`。舊的預訓練基底與它微調出來的模型是 `-1112`。
 
 | 模型名稱 | 模型類型 | 上下文長 | 模型規模 | 模型精度 | 狀態 |
 |---|---|---|---|---|---|
-| NSLM-2-90M | Chat | 2048 | 90M | BF16／INT8（ONNX） | 研發中（r4），尚未公開 |
-| NSLM-2-90M-Base | Base | 2048 | 90M | BF16 | 完成，尚未公開 |
-| NSLM-2-90M-Base2 | Base | 訓練視窗 32768 → 65536 | 90M | BF16 | 訓練中 |
-| NSLM-2-250M | Chat（PC 版） | — | 250M | — | 暫停 |
+| NSLM-2-90M-1206 | Chat | 65536 | 90M | FP32（safetensors）／F16、Q8_0（GGUF）／INT8、FP32（ONNX） | 正式版：[safetensors](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206)、[GGUF](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-GGUF)、[ONNX](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-1206-ONNX) |
+| NSLM-2-90M-Base | Base | 訓練視窗 32768 → 65536 | 90M | FP32（safetensors） | 已公開：[Hugging Face](https://huggingface.co/AmanoShizukikun/NSLM-2-90M-Base) |
+| NSLM-2-90M-1112 | Chat | 2048 | 90M | BF16／INT8（ONNX） | 舊版（以 Base-1112 微調），只供比較 |
+| NSLM-2-90M-Base-1112 | Base | 2048 | 90M | BF16 | 舊版預訓練模型 |
+| NSLM-2-300M | Chat（PC 版） | — | 300M | — | 開發中（`configs/model/nslm-2-300m.yaml`） |
 
 舊版模型（v1 架構）：[NS-LM-1.6-50M-Base](https://huggingface.co/AmanoShizukikun/NS-LM-1.6-50M-Base)、[NS-LM-1.3-60M](https://huggingface.co/AmanoShizukikun/NS-LM-1.3-60M)。
 
@@ -97,9 +100,15 @@ pip install -r requirements.txt
 python -m pytest tests          # 確認環境正常
 ```
 
+### 下載模型
+```shell
+hf download AmanoShizukikun/NSLM-2-90M-1206 --local-dir models/NSLM-2-90M-1206
+```
+也可以在 WebUI 的「設定 › 模型下載」或應用程式的「設定 › 模型下載」直接下載。
+
 ## Cli 推理
 ```shell
-python inference.py --model 你的模型資料夾路徑                          # 互動聊天
+python inference.py --model models/NSLM-2-90M-1206                  # 互動聊天（或你自己訓練的模型資料夾）
 python inference.py --model 你的模型資料夾路徑 --prompt "主人回來了～"    # 只回一句
 python scripts/deploy/export_onnx.py --model 你的模型資料夾路徑          # 匯出 int8 ONNX → <模型>/onnx-int8
 python inference.py --model 你的模型資料夾路徑/onnx-int8                 # 用 ONNX Runtime 推理
@@ -115,7 +124,7 @@ python webui/app.py                              # 自動找 models/NSLM-2-*，�
 python webui/app.py --model 你的模型資料夾路徑     # 只載入指定的模型
 python webui/app.py --host 0.0.0.0               # 讓區網其他裝置也能連
 ```
-Windows 可以直接雙擊 `webui/start_webui.bat`。版面像 Discord：左側對話列表（可收合成圖示列）、中間聊天、右側角色資料；有角色卡、自動記憶、設定集檢索、工具模式（實驗）、語音與視訊通話舞台、低效能模式。**推論端防護永遠開啟**（未成年保護、自傷求助資源）。詳細說明見 [webui/README.md](webui/README.md)。
+Windows 可以直接雙擊 `webui/start_webui.bat`。「設定 › 模型下載」可以直接從 Hugging Face 下載模型到 `models/`。版面像 Discord：左側對話列表（可收合成圖示列）、中間聊天、右側角色資料；有角色卡、自動記憶、設定集檢索、工具模式（實驗）、語音與視訊通話舞台、低效能模式。**推論端防護永遠開啟**（未成年保護、自傷求助資源）。詳細說明見 [webui/README.md](webui/README.md)。
 
 ### 推理伺服器（開發板或任何一台電腦）
 ```shell
@@ -127,7 +136,7 @@ python scripts/deploy/nslm_server.py --model 你的模型資料夾路徑/onnx-in
 - 不載入模型看介面：`python scripts/deploy/preview_server_ui.py`（假模型，開 `http://127.0.0.1:8791`）。
 
 ## 應用程式（Windows／Android）
-`apps/nslm-app` 是 Tauri 2 應用程式：核心是 Rust（連線、SSE 串流解析、本機儲存），介面沿用上面的網頁前端，同一份程式出 Windows 的 `.exe` 與 Android 的 `.apk`。目前是用戶端（連上面的推理伺服器）；裝置上直接推理、模型下載頁、語音與視訊通話開發中。建置方法見 [apps/nslm-app/README.md](apps/nslm-app/README.md)。
+`apps/nslm-app` 是 Tauri 2 應用程式：核心是 Rust，介面沿用上面的網頁前端，同一份程式出 Windows 的 `.exe` 與 Android 的 `.apk`。可以在裝置上直接推理（ONNX、GGUF、safetensors），也可以連上面的推理伺服器；「設定 › 模型下載」直接從 Hugging Face 下載模型；另有語音與視訊通話。建置方法見 [apps/nslm-app/README.md](apps/nslm-app/README.md)。
 
 ## 進行模型訓練
 ```shell
@@ -177,16 +186,20 @@ NSLM-2/
 
 ## 待辦事項
 - [ ] **高優先度：**
-  - [ ] Base2 預訓練完成，用篩選過的高品質資料做對話版（r5）。
-  - [ ] 通過安全與角色一致的評測後公開權重（Hugging Face、GitHub Releases）。
+  - [x] 新的預訓練模型 NSLM-2-90M-Base。
+  - [x] 在 Hugging Face 公開 NSLM-2-90M-Base 的權重。
+  - [x] 用新的預訓練模型與篩選過的高品質資料做對話版。
+  - [x] 公開對話版的權重（NSLM-2-90M-1206）。
+  - [ ] 提高事實正確性（回覆只根據工具查到的結果）。
   - [x] 開發板推理伺服器與網頁介面。
-  - [x] Windows／Android 應用程式（用戶端）。
+  - [x] Windows／Android 應用程式。
 
 - [ ] **功能:**
   - 應用程式
-    - [ ] 裝置上直接推理（不連伺服器）。
-    - [ ] 模型下載頁（GitHub、Hugging Face）。
-    - [ ] 語音通話、視訊通話（Live2D／3D 角色控制）。
+    - [x] 裝置上直接推理（不連伺服器）。
+    - [x] 模型下載頁（Hugging Face）。
+    - [x] 語音通話、視訊通話（Live2D／3D 角色控制）。
+    - [ ] Android 的 llama.cpp（GGUF）。
   - 文件
     - [ ] 英文、日文說明文件更新。
 

@@ -1,22 +1,7 @@
-//! 裝置上的 ONNX Runtime 引擎（`src/nslm/runtime/engine.py` 的 `OrtEngine` 的移植，只支援 `kv: "shared"` 的匯出）。
-//!
-//! - 每層一塊固定長度的 KV 緩衝，同時綁成輸入與輸出，GroupQueryAttention 就地寫入（不配置、不複製）。
-//! - 匯出裡有 `decode.onnx`（單 token 的靜態圖）而且選項允許時，一次只餵一個 token 的步驟用它，prefill 用 `model.onnx`；
-//!   兩個 session 共用同一組 KV 緩衝。
-//! - 局部:全域注意力的匯出：形狀沒有 -2 的狀態（局部層的 KV、Canon／Engram）是「小狀態」，兩組緩衝輪流當輸入與輸出；
-//!   這種模型不能任意截斷。
-//!
-//! 和 Python 版不同的地方：
-//! - 每一步重新建立 IOBinding（Python 只綁一次）。綁定本身很便宜，換來的是不用長期持有綁定物件。
-//! - 沒有做「兩個 session 共用查表權重」（`shared_initializers` 的記憶體映射）：同時用兩張圖時 embedding 會各載入一份。
-//!   記憶體吃緊的裝置把 `decode_graph` 關掉（只用 `model.onnx`）。
-//!
-//! ONNX Runtime 的動態函式庫在執行時載入（[`environment`]）：Windows 是 `onnxruntime.dll`，Android 是 `libonnxruntime.so`。
-
 use std::path::Path;
 use std::sync::OnceLock;
 
-use ort::environment::Environment;
+pub use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -28,7 +13,6 @@ fn other(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
 }
 
-/// 載入 ONNX Runtime 的動態函式庫並建立環境（整個程式只做一次；之後再呼叫回同一個）。
 pub fn environment(dylib: &Path) -> Result<&'static Environment, EngineError> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     ENV.get_or_init(|| {
@@ -47,13 +31,16 @@ struct StateMeta {
     dtype: String,
 }
 
+pub const KV_DIM: &str = "kv_buffer";
+
 #[derive(Debug, Clone, Deserialize)]
 struct DecodeMeta {
     file: String,
     max_len: usize,
+    #[serde(default)]
+    kv: String,
 }
 
-/// 模型資料夾的 `ns_export.json`
 #[derive(Debug, Clone, Deserialize)]
 struct ExportMeta {
     kv: String,
@@ -66,13 +53,9 @@ struct ExportMeta {
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
-    /// ONNX Runtime 的運算執行緒數
     pub threads: usize,
-    /// 上下文上限；None＝匯出的預設（有 decode 圖就是它的緩衝長度，否則 min(2048, 位置上限)）
     pub max_len: Option<usize>,
-    /// 有 `decode.onnx` 時單 token 的步驟用它（比較快；多佔一份 embedding 的記憶體）
     pub decode_graph: bool,
-    /// 執行緒在節點之間忙等不睡眠（生成時比較快、CPU 比較忙）
     pub spin: bool,
     pub prefill_chunk: usize,
 }
@@ -89,14 +72,11 @@ enum Small {
 }
 
 pub struct OrtEngine {
-    sess: Session,
-    dec: Option<Session>,
-    /// 會隨上下文長大的全域 KV：（狀態名稱, 緩衝）
     kv: Vec<(String, Tensor<f32>)>,
-    /// 小狀態：（狀態名稱, 兩組緩衝）
     small: Vec<(String, Small)>,
     logits: Tensor<f32>,
-    /// 哪一組小狀態緩衝是目前的輸入
+    dec: Option<Session>,
+    sess: Session,
     cur: usize,
     pos: usize,
     max_len: usize,
@@ -109,8 +89,8 @@ fn grows(s: &StateMeta) -> bool {
     s.shape.iter().any(|d| *d < 0)
 }
 
-fn session(env: &Environment, path: &Path, o: &EngineOptions) -> Result<Session, EngineError> {
-    Session::builder(env)
+fn session(env: &Environment, path: &Path, o: &EngineOptions, kv_len: Option<usize>) -> Result<Session, EngineError> {
+    let mut builder = Session::builder(env)
         .map_err(other)?
         .with_intra_threads(o.threads.max(1))
         .map_err(other)?
@@ -121,14 +101,15 @@ fn session(env: &Environment, path: &Path, o: &EngineOptions) -> Result<Session,
         .with_optimization_level(GraphOptimizationLevel::All)
         .map_err(other)?
         .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
-        .map_err(other)?
-        .commit_from_file(path)
-        .map_err(|e| other(format!("載入 {} 失敗：{e}", path.display())))
+        .map_err(other)?;
+    if let Some(n) = kv_len {
+        builder = builder.with_dimension_override(KV_DIM, n as i64).map_err(other)?;
+    }
+    builder.commit_from_file(path).map_err(|e| other(format!("載入 {} 失敗：{e}", path.display())))
 }
 
 impl OrtEngine {
-    /// 載入模型資料夾（`ns_export.json`、`model.onnx`＋外部資料，選配 `decode.onnx`）。
-    pub fn load(env: &Environment, model_dir: &Path, o: &EngineOptions) -> Result<Self, EngineError> {
+    pub fn load(env: &'static Environment, model_dir: &Path, o: &EngineOptions) -> Result<Self, EngineError> {
         let meta_path = model_dir.join("ns_export.json");
         let meta: ExportMeta = serde_json::from_str(&std::fs::read_to_string(&meta_path).map_err(|e| other(format!("讀不到 {}：{e}", meta_path.display())))?)
             .map_err(|e| other(format!("{} 的格式不對：{e}", meta_path.display())))?;
@@ -139,17 +120,24 @@ impl OrtEngine {
         let mut dec_meta = meta.decode.clone().filter(|d| o.decode_graph && model_dir.join(&d.file).exists());
         if let (Some(d), Some(want)) = (&dec_meta, o.max_len) {
             if want > d.max_len {
-                dec_meta = None; // 靜態圖的 KV 緩衝不夠長
+                dec_meta = None;
             }
         }
         let mut kv_len = max_len;
+        let mut chosen = None;
         if let Some(d) = &dec_meta {
-            kv_len = d.max_len;
-            max_len = o.max_len.map_or(kv_len, |m| m.min(kv_len));
+            if d.kv == "dynamic" {
+                kv_len = o.max_len.unwrap_or_else(|| d.max_len.min(crate::models::DEFAULT_CTX));
+                max_len = kv_len;
+                chosen = Some(kv_len);
+            } else {
+                kv_len = d.max_len;
+                max_len = o.max_len.map_or(kv_len, |m| m.min(kv_len));
+            }
         }
-        let sess = session(env, &model_dir.join("model.onnx"), o)?;
+        let sess = session(env, &model_dir.join("model.onnx"), o, chosen)?;
         let dec = match &dec_meta {
-            Some(d) => Some(session(env, &model_dir.join(&d.file), o)?),
+            Some(d) => Some(session(env, &model_dir.join(&d.file), o, chosen)?),
             None => None,
         };
         let vocab = sess
@@ -167,7 +155,7 @@ impl OrtEngine {
             if grows(s) {
                 let shape: Vec<i64> = s.shape.iter().map(|d| if *d == -2 { kv_len as i64 } else { *d }).collect();
                 let mut t = Tensor::<f32>::new(alloc, shape).map_err(other)?;
-                t.extract_tensor_mut().1.fill(0.0); // 真的寫一次：實體記憶體現在就配好，生成途中不會缺頁
+                t.extract_tensor_mut().1.fill(0.0);
                 kv.push((s.name.clone(), t));
             } else if s.dtype == "int64" {
                 let make = || Tensor::<i64>::new(alloc, s.shape.clone()).map_err(other);
@@ -177,9 +165,21 @@ impl OrtEngine {
                 small.push((s.name.clone(), Small::F32([make()?, make()?])));
             }
         }
-        let mut logits = Tensor::<f32>::new(alloc, vec![1i64, vocab as i64]).map_err(other)?;
+        let mut logits = Tensor::<f32>::new(sess.allocator(), vec![1i64, vocab as i64]).map_err(other)?;
         logits.extract_tensor_mut().1.fill(0.0);
-        let mut engine = Self { sess, dec, kv, small, logits, cur: 0, pos: 0, max_len, prefill_chunk: o.prefill_chunk.max(1), vocab, pad_id: meta.pad_token_id };
+        let mut engine = Self {
+            kv,
+            small,
+            logits,
+            dec,
+            sess,
+            cur: 0,
+            pos: 0,
+            max_len,
+            prefill_chunk: o.prefill_chunk.max(1),
+            vocab,
+            pad_id: meta.pad_token_id,
+        };
         engine.reset();
         Ok(engine)
     }
@@ -188,7 +188,6 @@ impl OrtEngine {
         self.vocab
     }
 
-    /// 有沒有用 decode 圖
     pub fn has_decode_graph(&self) -> bool {
         self.dec.is_some()
     }
@@ -204,7 +203,7 @@ impl OrtEngine {
         io.bind_input("total_len", &total_len)?;
         for (name, buf) in &mut self.kv {
             io.bind_input(format!("in.{name}"), &*buf)?;
-            io.bind_output(format!("out.{name}"), buf)?; // 同一塊緩衝：就地更新
+            io.bind_output(format!("out.{name}"), buf)?;
         }
         let (a, b) = (self.cur, 1 - self.cur);
         for (name, bufs) in &mut self.small {
@@ -224,6 +223,16 @@ impl OrtEngine {
         self.cur = b;
         Ok(())
     }
+
+    fn clear_small(&mut self) {
+        let pad = self.pad_id;
+        for (_, bufs) in &mut self.small {
+            match bufs {
+                Small::F32(t) => t[0].extract_tensor_mut().1.fill(0.0),
+                Small::I64(t) => t[0].extract_tensor_mut().1.fill(pad),
+            }
+        }
+    }
 }
 
 impl Engine for OrtEngine {
@@ -240,20 +249,13 @@ impl Engine for OrtEngine {
     }
 
     fn can_truncate(&self) -> bool {
-        self.small.is_empty() // 只有會長大的 KV：截到任意位置都精確
+        self.small.is_empty()
     }
 
     fn reset(&mut self) {
         self.pos = 0;
         self.cur = 0;
-        let pad = self.pad_id;
-        for (_, bufs) in &mut self.small {
-            match bufs {
-                Small::F32(t) => t[0].extract_tensor_mut().1.fill(0.0),
-                Small::I64(t) => t[0].extract_tensor_mut().1.fill(pad),
-            }
-        }
-        // KV 緩衝不用清：GroupQueryAttention 只讀到 total_len
+        self.clear_small();
     }
 
     fn truncate(&mut self, pos: usize) -> Result<(), EngineError> {

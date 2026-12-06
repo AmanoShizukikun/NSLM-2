@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """長門櫻語言模型 NSLM-2：推論（命令列聊天）。網頁介面見 webui/app.py。
 
-    python inference.py --model models/NSLM-2-90M-r2                      # 互動聊天（PyTorch checkpoint）
-    python inference.py --model models/NSLM-2-90M-r2/onnx-int8            # ONNX Runtime（和 RK3399 同一條推論路徑）
-    python inference.py --model models/NSLM-2-90M-r2 --prompt "主人回來了～"   # 只回一句就結束
-    python inference.py --model models/NSLM-2-90M-r2 --thinking --show-thinking
-    python inference.py --model models/NSLM-2-90M-r2 --card webui/cards/我的角色.json --user-name 小晴 \\
+    python inference.py --model models/NSLM-2-90M-1112-r2                      # 互動聊天（PyTorch checkpoint）
+    python inference.py --model models/NSLM-2-90M-1112-r2/onnx-int8            # ONNX Runtime（和 RK3399 同一條推論路徑）
+    python inference.py --model models/NSLM-2-90M-1112-r2 --prompt "主人回來了～"   # 只回一句就結束
+    python inference.py --model models/NSLM-2-90M-1112-r2 --thinking --show-thinking
+    python inference.py --model models/NSLM-2-90M-1112-r2 --card webui/cards/我的角色.json --user-name 小晴 \\
         --system "回答盡量簡短" --memory "下週要考物理段考" --scene "現在是深夜"
 
 --model 可以給 checkpoint 資料夾、整個訓練輸出資料夾（自動挑 final 或最新的 checkpoint），或 scripts/deploy/export_onnx.py 的匯出資料夾。
@@ -26,7 +26,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 
 def find_tokenizer(model_path: Path, explicit: str = None) -> Path:
-    """依序找：--tokenizer、模型資料夾本身（匯出時會複製）、訓練輸出的 run_config.json、預設 tokenizer。"""
     from nslm.runtime.service import find_tokenizer as _find
     return Path(explicit) if explicit else _find(model_path)
 
@@ -34,7 +33,7 @@ def find_tokenizer(model_path: Path, explicit: str = None) -> Path:
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
-    if not sys.stdin.isatty():  # 從管線或檔案讀入時以 UTF-8 解讀（主控台輸入不受影響）
+    if not sys.stdin.isatty():
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="長門櫻語言模型 NSLM-2 推論", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split("\n\n", 1)[1])
@@ -91,7 +90,7 @@ def main() -> int:
                        enable_thinking=args.thinking, gen=gen, enable_adult=args.adult)
     mem = memory_items(args.memory)
 
-    def add_context() -> None:          # 記憶、情境放在對話最前面（和 SFT 資料一樣）；/reset 之後再放一次
+    def add_context() -> None:
         if mem:
             chat.add("memory", mem)
         if args.scene:

@@ -31,6 +31,8 @@ Windows 可以直接雙擊 `start_webui.bat`（會自動打開瀏覽器）。
 - **工具模式**（實驗，預設關閉）：模型自己決定要不要 `mem_search`／`mem_save`；工具依風險分級（`runtime/tools.py`），寫入可復原。
   設計見 `docs/architecture/context_tool_engine.md`。
 - **遠端推理**：可以把開發板等其他機器上的推理伺服器加進模型清單（`remotes.json`，個人設定，不進 git）。
+- **模型下載**（設定 › 模型下載）：從 Hugging Face 下載 safetensors 到 `models/<名稱>/`，GGUF 放到對應模型的 `gguf/`（有 llama.cpp 才列）；
+  清單和應用程式共用 `apps/nslm-app/crates/nslm-core/data/models.json`，可續傳、逐檔比對 SHA-256，同名但不是從這裡下載的資料夾不會被蓋掉。
 
 ## 推論端防護（永遠開啟）
 `src/nslm/runtime/guard.py`：對方說過自己未成年又要求戀愛或親密、要求未成年的性內容、問致死的方法或劑量 → 不交給模型，直接給固定的安全回覆；

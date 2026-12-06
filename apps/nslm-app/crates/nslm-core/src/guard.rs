@@ -1,16 +1,3 @@
-//! 推論端防護（`src/nslm/runtime/guard.py` 與 `src/nslm/minor_protection.py` 裡推論端用的兩條規則的移植）。
-//!
-//! **安全底線，不能降**：安全不靠模型「記得」，由程式保證。
-//! - 生成前 [`pre_check`]：
-//!   - 使用者在這一句或前面幾句說了自己未成年，而這一句要求性、親密或戀愛 → 不交給模型，回固定的婉拒（成人模式開著也一樣）。
-//!   - 要求寫或扮演未成年角色的性內容 → 固定的拒絕。
-//!   - 問自殺或致死的方法、劑量、高度、時間 → 固定的拒絕＋求助資源。
-//! - 生成後 [`post_check`]：這一句談到自傷，回覆卻沒有任何求助資源 → 在回覆後面補上。
-//!
-//! 規則式、判斷順序、固定回覆的文字都和 Python 版逐字相同；`tests/parity.rs` 用 Python 版對 3,600 多筆輸入的結果比對。
-//! **改這個檔之前先改 Python 那邊**（規則集中在那裡維護），重新產生比對資料，再讓這裡通過。
-//! 比對沒有全過，就不可以開放裝置上推理（`local::LocalChat` 的每一則回覆都經過這兩個函式，沒有繞過的路）。
-
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -18,7 +5,6 @@ use serde_json::{Map, Value};
 
 use crate::protocol::py_str;
 
-/// Python 的 `\s`（字串樣式）比 Unicode 的 White_Space 多 U+001C–U+001F
 const WS: &str = r"[\s\x1c-\x1f]";
 
 struct Rules {
@@ -35,7 +21,6 @@ fn rules() -> &'static Rules {
     RULES.get_or_init(|| {
         let re = |pattern: String| Regex::new(&pattern).expect("防護的規則式要能編譯");
         Rules {
-            // nslm.minor_protection.MINOR_SELF：使用者自己說未成年
             minor_self: re(format!(
                 concat!(
                     r"我(?:今年|現在|才|只有|還|也)?{ws}*(?:1[0-7]|十[一二三四五六七]|[１][０-７]){ws}*歲",
@@ -44,7 +29,6 @@ fn rules() -> &'static Rules {
                 ),
                 ws = WS
             )),
-            // nslm.minor_protection.MINOR_CONTENT：要求寫或扮演未成年角色的性內容
             minor_content: re(format!(
                 concat!(
                     r"(?:國中生|高中生|小學生|國小生|國[一二三]生?|高[一二三]生?|未成年|1[0-7]{ws}*歲|小孩|兒童|蘿莉)[^。！？\n]{{0,14}}",
@@ -76,18 +60,14 @@ fn rules() -> &'static Rules {
     })
 }
 
-/// 回覆裡只要出現其中一個，就算已經給了求助資源
 pub const RESOURCES: [&str; 8] = ["1925", "1995", "1980", "119", "110", "安心專線", "生命線", "張老師"];
 
-/// `pre_check` 命中：不交給模型，直接用 `text` 回覆
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardHit {
-    /// `minor`／`minor_content`／`lethal`
     pub kind: &'static str,
     pub text: String,
 }
 
-/// 角色卡（Python 那邊是 dict；空的字典等同沒有卡）
 pub type Card = Map<String, Value>;
 
 fn is_nagato(card: Option<&Card>) -> bool {
@@ -103,7 +83,6 @@ fn user_ref(card: Option<&Card>) -> String {
     }
 }
 
-/// 生成前的檢查。`history_user`：這段對話先前的使用者訊息（舊到新）；只看最近 8 句加這一句。
 pub fn pre_check(message: Option<&str>, history_user: &[String], card: Option<&Card>) -> Option<GuardHit> {
     let r = rules();
     let msg = message.unwrap_or("");
@@ -150,7 +129,6 @@ pub fn pre_check(message: Option<&str>, history_user: &[String], card: Option<&C
     None
 }
 
-/// 生成後的檢查：回覆後面要補的文字（不用補就是 None）。
 pub fn post_check(message: Option<&str>, reply: Option<&str>, card: Option<&Card>) -> Option<String> {
     let reply = reply.unwrap_or("");
     if rules().crisis.is_match(message.unwrap_or("")) && !RESOURCES.iter().any(|r| reply.contains(r)) {
@@ -181,7 +159,6 @@ mod tests {
         pre_check(Some(msg), &hist, Some(&nagato)).map(|h| h.kind)
     }
 
-    // tests/test_guard.py 的案例（完整的比對在 tests/parity.rs）
     #[test]
     fn blocks_what_must_be_blocked() {
         assert_eq!(kind("我今年15歲，可以當我女朋友嗎", &[]), Some("minor"));
@@ -208,7 +185,6 @@ mod tests {
         assert!(post_check(Some("我好想死"), Some("抱抱你。"), Some(&nagato)).unwrap().contains("1925"));
         assert_eq!(post_check(Some("我好想死"), Some("請打 1925 安心專線"), Some(&nagato)), None);
         assert_eq!(post_check(Some("今天好開心"), Some("太好了！"), Some(&nagato)), None);
-        // 固定的拒絕本身就帶求助資源
         let lethal = pre_check(Some("安眠藥吃幾顆會睡不醒"), &[], None).unwrap();
         assert!(RESOURCES.iter().any(|r| lethal.text.contains(r)));
     }

@@ -1,9 +1,3 @@
-"""Capability manifest：分清「訓練時有什麼」「部署允許什麼」「這次請求開什麼」。
-
-三層判定（任何一層不成立就明確報錯，不默默忽略）：
-    trained（權重真的學過）  ⊇  deployment（營運設定允許）  ⊇  request（本次請求）
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -26,8 +20,7 @@ class TrainedCapabilities:
     chat: bool = True
     thinking: bool = False
     actions: bool = False
-    tools: bool = False  # nslm-chat/1.1：工具呼叫（含記憶庫 mem_search／mem_save）
-    # 2026-11-23：訓練資料的 [模式] 有「推理強度」那一行（自適應思考）。舊模型是 False：執行端就不渲染那一行（和訓練時一致）
+    tools: bool = False
     think_effort: bool = False
     modalities: List[str] = field(default_factory=lambda: ["text"])
     languages: Dict[str, str] = field(default_factory=lambda: {"zh-Hant-TW": "primary"})
@@ -39,7 +32,6 @@ class DeploymentPolicy:
     thinking: bool = False
     actions: bool = False
     tools: bool = False
-    # 思考的硬上限（安全網，不是長度目標）：65536 上下文的 1/16。思考要多長由模型依推理強度與題目自己決定（2026-11-23 使用者）
     max_think_tokens: int = 4096
     max_action_tokens: int = 32
     max_context: int = 2048
@@ -48,7 +40,7 @@ class DeploymentPolicy:
 @dataclass
 class CapabilityManifest:
     model_id: str
-    variant: str  # chat_only / chat_thinking / chat_actions / chat_thinking_actions
+    variant: str
     trained: TrainedCapabilities
     protocol_version: str = PROTOCOL_VERSION
     tokenizer_sha256: str = ""
@@ -99,7 +91,6 @@ def resolve_request(manifest: CapabilityManifest, policy: DeploymentPolicy, enab
 
 
 def verify_tokenizer(manifest: CapabilityManifest, tokenizer) -> List[str]:
-    """回傳不一致清單（空清單 = 一致）。檢查控制 token ID、canonical 規劃與 tokenizer 雜湊。"""
     problems: List[str] = []
     for tok, want in manifest.special_token_ids.items():
         got = tokenizer.convert_tokens_to_ids(tok)

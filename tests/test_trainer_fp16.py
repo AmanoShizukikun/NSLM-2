@@ -1,5 +1,3 @@
-"""fp16＋GradScaler（給沒有原生 bf16 的 T4）：溢位會被跳過且 scale 下降、loss 正常下降、續訓含 scaler 狀態。需要 CUDA。"""
-
 import sys
 from pathlib import Path
 
@@ -10,9 +8,9 @@ ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_trainer import cfgs, make_packed  # noqa: E402
+from test_trainer import cfgs, make_packed
 
-from nslm.train.trainer import Trainer  # noqa: E402
+from nslm.train.trainer import Trainer
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
 
@@ -25,7 +23,7 @@ def _cfg(root, steps, **train):
 
 def test_fp16_overflow_skips_and_loss_drops(tmp_path):
     make_packed(tmp_path)
-    m, d, t = _cfg(tmp_path, 30, fp16_init_scale=2.0 ** 24)  # 故意從偏大的 scale 開始 → 前幾步一定溢位
+    m, d, t = _cfg(tmp_path, 30, fp16_init_scale=2.0 ** 24)
     logs = []
     tr = Trainer(m, d, t, str(tmp_path / "run"), device="cuda", log=logs.append)
     assert tr.scaler.is_enabled() and tr.amp_dtype == torch.float16
@@ -47,5 +45,4 @@ def test_fp16_resume_restores_scaler(tmp_path):
     rb = b.train()
     c = Trainer(m, d, t, str(tmp_path / "c"), device="cuda", log=lambda *_: None)
     rc = c.train()
-    # GPU 上不保證逐位元一致（atomic 累加順序），容許極小誤差
     assert abs(rb["bpb/all"] - rc["bpb/all"]) < 1e-3, (rb, rc)

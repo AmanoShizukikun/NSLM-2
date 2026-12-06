@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """NSLM-2（長門櫻語言模型 2）：訓練入口。
 
-    python train.py                                               # NSLM-2-90M 預訓練，輸出到 models/NSLM-2-90M-Base
+    python train.py                                               # NSLM-2-90M 預訓練（局部:全域＋Muon），輸出到 models/NSLM-2-90M-Base
     python train.py --preset sft --init models/NSLM-2-90M-Base    # NSLM-2-90M 的 SFT（nslm-chat/1.1），輸出到 models/NSLM-2-90M
-    python train.py --model ns-s --out models/ns-s-pretrain       # 換成其他架構（ns-s：G2 對照組；nslm-2-250m：PC 版，暫停）
+    python train.py --model nslm-2-300m --out models/NSLM-2-300M-Base     # 換成其他架構（nslm-2-300m：電腦版）
     python train.py --list                                   # 列出所有可用的設定
     python train.py --dry-run                                # 只印出實際使用的設定，不訓練
 
 - 預設組合（--preset）只是三個設定檔的捷徑；--model／--data／--train 可以個別換掉。
-  它們可以寫短名，例如 ns-s，也可以寫 YAML 路徑。
+  它們可以寫短名，例如 nslm-2-300m，也可以寫 YAML 路徑。
 - --set 可以覆寫任何欄位，例如 --set train.optimizer.lr=0.002 model.attn_gate=none。
 - --init（SFT）：模型結構一律照那個 checkpoint 自己的 config.json（局部:全域視窗、rope_theta 等），不照 --model 的 YAML；
-  有改到的欄位會寫進 log（2026-11-21：Base2 是局部:全域 3:1、rope_theta 2.5e6，SFT 預設的 YAML 沒有視窗）。
+  有改到的欄位會寫進 log（例如全 attention 的舊 checkpoint 配上局部:全域的 YAML，或 rope_theta 不同）。
+- 續訓（輸出資料夾已經有 checkpoint）時模型結構和 checkpoint 不同會直接報錯，不會默默換結構。
 - 中斷後執行同一個指令，會從最新的 checkpoint 逐位元續訓。
 - 想暫停時，在輸出資料夾放一個名為 PAUSE 的空檔案：訓練器會在下一個 step 存檔後退出。刪掉它再執行同一個指令即可續訓。
 - 訓練資料要先打包好：預訓練用 scripts/data/pack_pretrain.py，SFT 用 scripts/data/build_sft.py。詳見 README.md。
@@ -27,16 +28,14 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 PRESETS = {
-    # 2026-11-11：專注邊緣版，預設模型是 NSLM-2-90M（configs/model/nslm-2-90m.yaml，舊稱 NS-Edge-S）；SFT 用邊緣版混合 mix_sft_edge（2026-11-12：不含動作通道與表情手勢）
-    "pretrain": {"model": "nslm-2-90m", "data": "mix_pretrain_zh3", "train": "pretrain_wsd"},
-    "sft": {"model": "nslm-2-90m", "data": "mix_sft_edge", "train": "sft"},   # 邊緣版：不教動作與表情（sft_edge.yaml）
+    "pretrain": {"model": "nslm-2-90m", "data": "mix_pretrain_zh3", "train": "pretrain_base2"},
+    "sft": {"model": "nslm-2-90m", "data": "mix_sft_edge", "train": "sft"},
 }
 
 
 def default_out_name(model: str, preset: str) -> str:
-    """nslm-2-90m → NSLM-2-90M-Base（預訓練）／NSLM-2-90M（SFT 後的對話版）；其他架構維持 <名稱>-<組合>。"""
     stem = Path(model).stem
-    stem = {"ns-edge-s": "nslm-2-90m", "ns-m": "nslm-2-250m"}.get(stem, stem)
+    stem = {"ns-edge-s": "nslm-2-90m", "nslm-2-90m-v3": "nslm-2-90m"}.get(stem, stem)
     if stem.startswith("nslm-2-"):
         return stem.upper() + ("-Base" if preset == "pretrain" else "")
     return f"{stem}-{preset}"
@@ -67,9 +66,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="長門櫻語言模型 v3 訓練", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split("\n\n", 1)[1])
     ap.add_argument("--preset", choices=sorted(PRESETS), default="pretrain", help="預設組合（預設 pretrain）")
-    ap.add_argument("--model", help="模型設定，例如 nslm-2-90m（預設）、ns-s")
+    ap.add_argument("--model", help="模型設定，例如 nslm-2-90m（預設）、nslm-2-300m")
     ap.add_argument("--data", help="資料混合設定，例如 mix_pretrain_zh3、mix_sft_v1")
-    ap.add_argument("--train", help="訓練超參數，例如 pretrain_wsd、sft、ablation_screen")
+    ap.add_argument("--train", help="訓練超參數，例如 pretrain_base2（預設）、sft、ablation_screen")
     ap.add_argument("--out", help="輸出資料夾（預設 models/<模型>-<組合>）")
     ap.add_argument("--init", help="SFT 用：從這個預訓練 checkpoint（或訓練輸出資料夾）載入權重")
     ap.add_argument("--resume", default="auto", help="auto（從最新 checkpoint 續訓）／none／checkpoint 路徑")

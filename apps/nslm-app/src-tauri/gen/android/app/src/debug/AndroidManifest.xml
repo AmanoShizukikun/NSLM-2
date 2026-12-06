@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- 偵錯版專用的裝置工具測試入口（ToolTestReceiver.kt）；正式版不含這個接收器 -->
+        <receiver android:name=".ToolTestReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="app.nslm.chat.TOOL_TEST" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

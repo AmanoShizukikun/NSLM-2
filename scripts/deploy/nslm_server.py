@@ -5,7 +5,7 @@
 對話模板用 nslm.protocol.render 的純 Python 版，和 chat_template.jinja 逐字相同，所以不用 transformers 與 jinja2）。
 
     python nslm_server.py --models-dir ~/nslm-serve --port 8080
-    python nslm_server.py --model models/onnx/NSLM-2-90M-r3/onnx-int8 --model <另一個匯出>
+    python nslm_server.py --model models/onnx/NSLM-2-90M-1112-r3/onnx-int8 --model <另一個匯出>
 
 模型：--model（可以給多次）與 --models-dir（找底下有 ns_export.json 的資料夾）。記憶體裡一次只放一個，請求指定別的模型時才換
 （`model` 欄位；換模型約 10 秒）。
@@ -22,6 +22,14 @@ HTTP（和 llama.cpp server／OpenAI 相容的部分）：
                                        回覆有 reasoning_content（思考）、timings（llama.cpp 格式）、nslm.guard（防護有沒有介入）
   POST /completion、/v1/completions     純文字接續（llama.cpp 的 prompt／n_predict；OpenAI 的 prompt／max_tokens）
   POST /tokenize、/detokenize、/apply-template
+工具（和 App 同一套協定：記憶檔、提醒、知識庫由用戶端保存並每輪送來，工具改了什麼放在回覆的 nslm_tool 裡傳回）：
+  POST /nslm/chat                      OpenAI 串流格式，另外收 tools、options（enabled_tools、mode、rules、autocompact、temp）、now、
+                                       reminders、memory_files、kb、overflow、archive、conv_id；delta 會有 nslm_tool、nslm_confirm、
+                                       nslm_compact、nslm_setting；斜線指令與 @ 來源由這裡處理（finish_reason 是 slash／mention）
+  POST /nslm/tool_decide {id, allow, always}       回覆 nslm_confirm（120 秒沒回覆就當作不同意）
+  POST /nslm/reminders {op, store, args, now}       add／cancel／list／fire，回傳 {store, out}
+  POST /nslm/session/remove {id}                    忘掉這段對話在伺服器上的摘要與允許清單（只放在記憶體，重開就沒了）
+  GET  /v1/tools、/tools                            工具清單、指令與 @ 來源
   GET  /                               網頁介面（nslm_server_ui.html：和桌面 WebUI 同一套版面的精簡版；檔案更新就重讀，不用重啟）
   GET  /static/<檔名>                  網頁介面用的樣式表與圖檔（和桌面 WebUI 共用：style.css、logo.png、logo-256.png、avatar.png）
 取樣參數：temperature、top_p、top_k、repeat_penalty（或 repetition_penalty）、seed、max_tokens（或 n_predict）、stop。
@@ -54,7 +62,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -64,24 +72,27 @@ for _p in (HERE / "src", HERE.parents[1] / "src"):
         sys.path.insert(0, str(_p))
         break
 
-from nslm.protocol.render import (THINK_EFFORT_DEPTH, THINK_EFFORTS, THINK_HARD_CAP, render_conversation,  # noqa: E402
+from nslm.protocol.render import (THINK_EFFORT_DEPTH, THINK_EFFORTS, THINK_HARD_CAP, render_conversation,
                                   render_message)
-from nslm.protocol.special_tokens import TOKEN_TO_ID  # noqa: E402
-from nslm.runtime.chat import ChatSession  # noqa: E402
-from nslm.runtime.engine import ContextFull, OrtEngine  # noqa: E402
-from nslm.runtime.guard import post_check, pre_check  # noqa: E402
-from nslm.runtime.sampling import GenConfig, sample_next  # noqa: E402
+from nslm.protocol.special_tokens import TOKEN_TO_ID
+from nslm.runtime.appchat import AppChat, AppChatError, Outcome, harness_model, reminders_op, settle
+from nslm.runtime.chat import ChatSession
+from nslm.runtime.engine import ONNX_DEFAULT_CTX, ContextFull, OrtEngine
+from nslm.runtime.guard import post_check, pre_check
+from nslm.runtime.sampling import GenConfig, sample_next
+from nslm.runtime.service import decide_tool, tools_of
 
 DEFAULT_MAX_TOKENS = 320
 STOP_IDS = {TOKEN_TO_ID["<|im_end|>"], TOKEN_TO_ID["<|endoftext|>"], TOKEN_TO_ID["<|pad|>"]}
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json")
 SESSION_IDLE_S = 3600
+CTX_MIN = 512
+MEM_RESERVE = 128 << 20
 UI_FILE = HERE / "nslm_server_ui.html"
-# 網頁介面和桌面 WebUI 共用同一份樣式表與圖檔（2026-11-23）：板子上放在同資料夾的 static/，在專案裡跑時直接用 webui/static/
 STATIC_DIRS = (HERE / "static", HERE.parents[1] / "webui" / "static")
-STATIC_FILES = {"style.css": "text/css; charset=utf-8", "logo.png": "image/png", "logo-256.png": "image/png", "avatar.png": "image/png"}
-# 舊模型（沒有用推理強度訓練）：強度換算成思考上限。和 nslm.runtime.service.EFFORTS 相同（那個模組要 torch，板子上不能 import）
-EFFORTS = {"low": 48, "mid": 80, "high": 120, "max": 160}
+STATIC_FILES = {"style.css": "text/css; charset=utf-8", "logo.png": "image/png", "logo-256.png": "image/png", "avatar.png": "image/png",
+                "stage.js": "text/javascript; charset=utf-8", "caption.js": "text/javascript; charset=utf-8"}
+EFFORTS = dict(THINK_EFFORT_DEPTH)
 
 
 def log(msg: str) -> None:
@@ -93,7 +104,6 @@ class BadRequest(ValueError):
 
 
 def static_file(name: str):
-    """共用的樣式表與圖檔：回傳 (內容, MIME, ETag)；不在白名單或找不到回 None。"""
     ctype = STATIC_FILES.get(name)
     if not ctype:
         return None
@@ -110,7 +120,6 @@ _UI: Dict[str, Any] = {"mtime": None, "data": None}
 
 
 def ui_page() -> Optional[bytes]:
-    """網頁介面：檔案有更新就重讀，部署新頁面不用重啟服務。"""
     try:
         m = UI_FILE.stat().st_mtime_ns
     except OSError:
@@ -120,16 +129,22 @@ def ui_page() -> Optional[bytes]:
     return _UI["data"]
 
 
-def think_effort_of(path: Path) -> bool:
-    """推理強度（2026-11-23）：模型資料夾的 capabilities.json 寫 think_effort: true 才把強度寫進提示、思考上限用 4096。"""
+CAP_KEYS = ("tools", "tool_protocol", "tool_think", "tool_reflect")
+
+
+def capabilities_of(path: Path) -> Dict[str, Any]:
     try:
-        return bool(json.loads((path / "capabilities.json").read_text(encoding="utf-8")).get("think_effort"))
+        caps = json.loads((path / "capabilities.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return {}
+    return caps if isinstance(caps, dict) else {}
+
+
+def think_effort_of(path: Path) -> bool:
+    return bool(capabilities_of(path).get("think_effort"))
 
 
 def effort_key(v: Any) -> str:
-    """推理強度：收 low／mid／high／max 或中文（低／中／高／最高）；不認得回空字串。"""
     v = str(v or "").strip()
     return v if v in THINK_EFFORTS else next((k for k, lab in THINK_EFFORTS.items() if lab == v), "")
 
@@ -141,13 +156,10 @@ class NotFound(LookupError):
 
 
 class Stop(Exception):
-    """用戶端斷線或遇到 stop 字串：中止生成（在 on_event 裡丟出，引擎與快取仍一致）。"""
+    pass
 
 
-# ----------------------------------------------------------------------------- 分詞（tokenizers＋純 Python 模板）
 class BoardTokenizer:
-    """ChatSession 需要的 apply_chat_template／decode，不經過 transformers。"""
-
     def __init__(self, model_dir: Path):
         from tokenizers import Tokenizer
         self.t = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
@@ -174,19 +186,52 @@ class BoardTokenizer:
         return {"input_ids": ids} if return_dict else ids
 
 
-# ----------------------------------------------------------------------------- 模型
-def export_ctx(model_dir: Path) -> Optional[int]:
-    """匯出的上下文長度（和 OrtEngine 一樣：有 decode 圖就用它的緩衝長度，否則 min(2048, max_position_embeddings)）。"""
+def export_meta(model_dir: Path) -> Optional[Dict[str, Any]]:
     try:
-        meta = json.loads((model_dir / "ns_export.json").read_text(encoding="utf-8"))
+        return json.loads((model_dir / "ns_export.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def ctx_limits(model_dir: Path) -> Tuple[Optional[int], Optional[int]]:
+    meta = export_meta(model_dir)
+    if meta is None:
+        return None, None
     dec = meta.get("decode") or {}
-    return int(dec.get("max_len") or min(2048, int(meta.get("max_position_embeddings") or 2048)))
+    if dec.get("kv") == "dynamic":
+        top = int(dec["max_len"])
+        return min(ONNX_DEFAULT_CTX, top), top
+    n = int(dec.get("max_len") or min(2048, int(meta.get("max_position_embeddings") or 2048)))
+    return n, n
+
+
+def kv_bytes(model_dir: Path, ctx: int) -> int:
+    meta = export_meta(model_dir) or {}
+    return sum(4 * int(np.prod([ctx if int(d) < 0 else int(d) for d in s["shape"]]))
+               for s in meta.get("states", []) if any(int(d) < 0 for d in s["shape"]))
+
+
+def mem_available() -> Optional[int]:
+    try:
+        lines = Path("/proc/meminfo").read_text(encoding="ascii").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    return None
+
+
+def ctx_arg(body: Dict[str, Any]) -> Optional[int]:
+    v = body.get("n_ctx")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)) or not str(v).strip().isdigit():
+        raise BadRequest(f"n_ctx 要是 0（預設）或正整數：{v!r}")
+    return int(v)
 
 
 def find_models(model_args: List[str], dirs: List[str]) -> Dict[str, Path]:
-    """--model 與 --models-dir → {名稱: 匯出資料夾}。onnx-int8 用上一層的名字；其他格式加後綴（NSLM-2-90M-r3-fp32）。"""
     found: List[Path] = [Path(m).expanduser() for m in model_args]
     for d in dirs:
         root = Path(d).expanduser()
@@ -207,22 +252,29 @@ def find_models(model_args: List[str], dirs: List[str]) -> Dict[str, Path]:
 
 
 class Hub:
-    """一個載入中的模型：引擎、分詞器、HTTP 對話用的 ChatSession。owner：目前 KV 屬於誰（"http" 或某個引擎 session）。"""
-
-    def __init__(self, name: str, path: Path, eng, tok: BoardTokenizer):
-        self.name, self.path, self.eng, self.tok = name, path, eng, tok
+    def __init__(self, name: str, path: Path, eng, tok: BoardTokenizer, ctx: Optional[int] = None):
+        self.name, self.path, self.eng, self.tok, self.ctx = name, path, eng, tok, ctx
+        self.kv_bytes = kv_bytes(path, ctx) if ctx else 0
         self.uid = uuid.uuid4().hex
         self.owner: Optional[str] = None
         self.saved: Dict[str, Dict[str, np.ndarray]] = {}
         self.chat = ChatSession(eng, tok)
         self.think_effort = think_effort_of(path)
+        self.harness: Optional[Dict[str, Any]] = None
+
+    def harness_model(self) -> Dict[str, Any]:
+        if self.harness is None:
+            self.harness = harness_model(self.name, self.eng, self.tok.t, capabilities_of(self.path), self.think_effort)
+        if self.owner != "harness" and "harness" not in self.saved:
+            self.harness["agent"] = None
+        self.acquire("harness")
+        return self.harness
 
     def acquire(self, who: str) -> None:
-        """呼叫端要持有 Models.lock。"""
         if self.owner == who:
             return
         if self.owner is not None and self.owner != "http" and self.eng.pos > 0:
-            self.saved[self.owner] = self.eng.snapshot()      # 引擎 session：狀態留著，輪到它時還原
+            self.saved[self.owner] = self.eng.snapshot()
         snap = self.saved.pop(who, None) if who != "http" else None
         if snap is not None:
             self.eng.restore(snap)
@@ -234,15 +286,15 @@ class Hub:
 
 
 class Models:
-    """伺服器上的模型與引擎 session。所有計算都在 self.lock 裡（一次一個請求）。"""
-
     def __init__(self, paths: Dict[str, Path], threads: int = 2, max_len: Optional[int] = None,
-                 cards: Optional[Dict[str, Dict[str, str]]] = None, engine_factory: Optional[Callable[[Path], Any]] = None):
+                 cards: Optional[Dict[str, Dict[str, str]]] = None, engine_factory: Optional[Callable[[Path, Optional[int]], Any]] = None,
+                 app: Optional[AppChat] = None):
         if not paths:
             raise SystemExit("沒有模型：用 --model 或 --models-dir 指定 ONNX 匯出")
         self.paths, self.threads, self.max_len = paths, threads, max_len
         self.cards = cards or {}
         self.engine_factory = engine_factory
+        self.app = app
         self.lock = threading.Lock()
         self.hub: Optional[Hub] = None
         self.sessions: Dict[str, Dict[str, Any]] = {}
@@ -252,35 +304,68 @@ class Models:
     def default(self) -> str:
         return self.hub.name if self.hub else next(iter(self.paths))
 
+    def default_ctx(self, name: str) -> Optional[int]:
+        default, top = ctx_limits(self.paths[name])
+        if self.max_len and top:
+            return min(self.max_len, top)
+        return self.max_len or default
+
+    def ctx_info(self, name: str) -> Dict[str, Optional[int]]:
+        loaded = self.hub is not None and self.hub.name == name
+        return {"n_ctx": self.hub.eng.max_len if loaded else self.default_ctx(name),
+                "ctx_default": self.default_ctx(name), "ctx_max": ctx_limits(self.paths[name])[1]}
+
     def info(self) -> List[Dict[str, Any]]:
         return [{"id": n, "object": "model", "created": int(self.started), "owned_by": "nslm",
-                 "meta": {"n_ctx": (self.hub.eng.max_len if self.hub and self.hub.name == n else export_ctx(p)),
-                          "loaded": bool(self.hub and self.hub.name == n), "think_effort": think_effort_of(p)},
+                 "meta": {**self.ctx_info(n), "loaded": bool(self.hub and self.hub.name == n), "think_effort": think_effort_of(p),
+                          **{k: v for k, v in capabilities_of(p).items() if k in CAP_KEYS}},
                  "nslm_engine": True} for n, p in self.paths.items()]
 
-    def hub_for(self, name: Optional[str]) -> Hub:
-        """呼叫端要持有 self.lock。要的模型沒載入就換（先卸載目前的）。"""
+    def ctx_for(self, name: str, want: int) -> Optional[int]:
+        if want == 0:
+            return self.default_ctx(name)
+        top = ctx_limits(self.paths[name])[1]
+        if top and not CTX_MIN <= want <= top:
+            raise BadRequest(f"上下文長度要在 {CTX_MIN}～{top} token 之間（收到 {want}）")
+        return want
+
+    def check_memory(self, path: Path, ctx: Optional[int]) -> None:
+        have = mem_available()
+        if have is None or not ctx:
+            return
+        have += self.hub.kv_bytes if self.hub else 0
+        need = kv_bytes(path, ctx)
+        if need > have - MEM_RESERVE:
+            raise BadRequest(f"記憶體不夠開 {ctx} token 的上下文：需要 {need >> 20} MB，"
+                             f"這台扣掉保留的 {MEM_RESERVE >> 20} MB 只剩 {max(0, have - MEM_RESERVE) >> 20} MB")
+
+    def hub_for(self, name: Optional[str], n_ctx: Optional[int] = None) -> Hub:
         name = name or self.default()
         if name not in self.paths:
             raise BadRequest(f"沒有模型 {name!r}（這台有：{'、'.join(self.paths)}）")
-        if self.hub is None or self.hub.name != name:
-            if self.hub is not None:
-                log(f"卸載 {self.hub.name}（換成 {name}）")
-                self.hub = None
-                gc.collect()
-            path = self.paths[name]
-            t0 = time.time()
-            if self.engine_factory:
-                eng = self.engine_factory(path)
-            else:
-                eng = OrtEngine(path, threads=self.threads, max_len=self.max_len, prefill_chunk=64, spin=True, decode_graph=True)
-                eng.feed(list(range(10, 42)))                # 暖機
-                eng.reset()
-            self.hub = Hub(name, path, eng, BoardTokenizer(path))
-            log(f"載入 {name}（{time.time() - t0:.1f} 秒，上下文 {eng.max_len}，可截斷 {eng.can_truncate}）")
+        same = self.hub is not None and self.hub.name == name
+        if same and n_ctx is None:
+            return self.hub
+        ctx = self.default_ctx(name) if n_ctx is None else self.ctx_for(name, n_ctx)
+        if same and self.hub.ctx == ctx:
+            return self.hub
+        path = self.paths[name]
+        self.check_memory(path, ctx)
+        if self.hub is not None:
+            log(f"卸載 {self.hub.name}（換成 {name}，上下文 {ctx}）")
+            self.hub = None
+            gc.collect()
+        t0 = time.time()
+        if self.engine_factory:
+            eng = self.engine_factory(path, ctx)
+        else:
+            eng = OrtEngine(path, threads=self.threads, max_len=ctx, prefill_chunk=64, spin=True, decode_graph=True)
+            eng.feed(list(range(10, 42)))
+            eng.reset()
+        self.hub = Hub(name, path, eng, BoardTokenizer(path), ctx)
+        log(f"載入 {name}（{time.time() - t0:.1f} 秒，上下文 {eng.max_len}，可截斷 {eng.can_truncate}）")
         return self.hub
 
-    # ---------------------------------------------------------------- 引擎 session
     def _purge(self) -> None:
         now = time.time()
         for sid in [s for s, v in self.sessions.items() if now - v["last"] > SESSION_IDLE_S]:
@@ -293,7 +378,7 @@ class Models:
             self._purge()
             self.served["engine"] += 1
             if op == "open":
-                hub = self.hub_for(body.get("model"))
+                hub = self.hub_for(body.get("model"), ctx_arg(body))
                 sid = uuid.uuid4().hex
                 self.sessions[sid] = {"hub": hub.uid, "model": hub.name, "last": time.time(), "snaps": collections.OrderedDict(), "n": 0}
                 return {"session": sid, "model": hub.name, "max_len": hub.eng.max_len, "prefill_chunk": hub.eng.prefill_chunk,
@@ -301,7 +386,7 @@ class Models:
             sid = str(body.get("session") or "")
             sess = self.sessions.get(sid)
             if sess is None or self.hub is None or self.hub.uid != sess["hub"]:
-                self.sessions.pop(sid, None)                  # 伺服器重開過、換過模型或閒置太久：KV 已經不在
+                self.sessions.pop(sid, None)
                 raise NotFound("session 不在了，請重新開啟並重送上下文", "session_not_found")
             sess["last"] = time.time()
             hub = self.hub
@@ -343,13 +428,12 @@ class Models:
             raise NotFound(f"沒有引擎操作 {op}")
 
 
-# ----------------------------------------------------------------------------- 請求處理
 def _text(content: Any) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):                            # OpenAI 的 content parts
+    if isinstance(content, list):
         return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type", "text") == "text")
     return str(content)
 
@@ -422,7 +506,7 @@ def chat_completion(models: Models, body: Dict[str, Any], emit: Optional[Callabl
     finish, guard, model_name, n_ctx = "stop", None, None, None
 
     hit = pre_check(user_text, [m["content"] for m in rest[:-1] if m["role"] == "user"], persona)
-    if hit:                                                   # 防護：不交給模型
+    if hit:
         guard = hit["kind"]
         out["content"] = hit["text"]
         model_name = body.get("model") or models.default()
@@ -451,17 +535,15 @@ def chat_completion(models: Models, body: Dict[str, Any], emit: Optional[Callabl
                     emit({"reasoning_content": ev.data["text"]})
 
         with models.lock:
-            hub = models.hub_for(body.get("model"))
+            hub = models.hub_for(body.get("model"), ctx_arg(body))
             model_name = hub.name
             n_ctx = hub.eng.max_len
             gen = gen_config(body, hub.eng.max_len)
             effort = effort_key(body.get("effort") or body.get("think_effort") or kw.get("think_effort"))
             think_effort = (effort or "mid") if (think and hub.think_effort) else None
-            if think_effort:                    # 用推理強度訓練的模型：強度寫進提示，思考只有硬上限（4096）
-                gen.max_think_tokens = THINK_HARD_CAP
-            elif think and effort and body.get("max_think_tokens") is None:
-                gen.max_think_tokens = EFFORTS[effort]          # 舊模型：強度換算成思考上限（沒有另外給 max_think_tokens 時）
-            if think:                           # 回覆的額度和思考分開算（思考再長也一定有回覆）
+            if think and (effort or think_effort) and body.get("max_think_tokens") is None:
+                gen.max_think_tokens = EFFORTS[effort or "mid"]
+            if think:
                 gen.max_new_tokens = min(hub.eng.max_len, gen.max_new_tokens + gen.max_think_tokens)
             hub.acquire("http")
             s = hub.chat
@@ -477,7 +559,6 @@ def chat_completion(models: Models, body: Dict[str, Any], emit: Optional[Callabl
                 finish = "length" if res.stop_reason in ("length", "context_full") else "stop"
             except Stop:
                 finish = "stop"
-            # 快取＝提示＋已經餵進去的生成 token；正常結束時最後一個（結束符號）沒有餵
             usage["reused"] = s.last_reused
             usage["completion"] = max(0, len(s.cache) - usage["prompt"] + (1 if finish == "stop" else 0))
         add = post_check(user_text, out["content"], persona)
@@ -499,8 +580,39 @@ def chat_completion(models: Models, body: Dict[str, Any], emit: Optional[Callabl
                                         "cache_n": usage["reused"]}}
 
 
+def harness_chat(models: Models, body: Dict[str, Any], emit: Callable[[Dict[str, Any]], None],
+                 ping: Callable[[], None]) -> Tuple[Outcome, Hub]:
+    if models.app is None:
+        raise NotFound("這台伺服器沒有開工具（啟動時加了 --no-tools）")
+    persona = _persona(models, body.get("persona"))
+    with models.lock:
+        hub = models.hub_for(body.get("model"), ctx_arg(body))
+        out = models.app.chat(body, hub.harness_model(), persona, emit, ping)
+    models.served["harness"] += 1
+    return out, hub
+
+
+def settle_later(models: Models, hub: Hub) -> None:
+    def work() -> None:
+        with models.lock:
+            if models.hub is not hub or hub.owner != "harness" or hub.harness is None:
+                return
+            try:
+                settle(hub.harness)
+            except Exception as e:
+                log(f"整理對話快取失敗（下一輪重建）：{type(e).__name__}: {e}")
+    threading.Thread(target=work, daemon=True).start()
+
+
+def outcome_usage(r: Outcome) -> Dict[str, Any]:
+    n = r.completion
+    return {"usage": {"prompt_tokens": r.prompt, "completion_tokens": n, "total_tokens": r.prompt + n},
+            "timings": {"prompt_n": max(0, r.prompt - r.reused), "prompt_ms": r.prompt_ms, "predicted_n": n, "predicted_ms": r.predicted_ms,
+                        "predicted_per_second": round(n / max(r.predicted_ms / 1e3, 1e-6), 2) if n else 0.0, "cache_n": r.reused},
+            "nslm": {"guard": r.guard, "slash": r.slash, "n_ctx": r.n_ctx, "ctx_parts": None}}
+
+
 def _prompt_parts(s: ChatSession, rest) -> Dict[str, int]:
-    """提示的 token 數，以及其中「角色卡與系統指示」「記憶與情境」各佔多少（網頁的上下文圓環分段用；其餘是對話）。"""
     sysm = [{"role": "system", "content": s.system}] if s.system else []
     kw = dict(enable_thinking=s.enable_thinking, enable_adult=s.enable_adult, persona=s.persona, user_nickname=s.user_nickname,
               think_effort=getattr(s, "think_effort", None))
@@ -521,7 +633,7 @@ def raw_completion(models: Models, body: Dict[str, Any], emit: Optional[Callable
     text, gen_ids, finish = "", [], "length"
     tf = None
     with models.lock:
-        hub = models.hub_for(body.get("model"))
+        hub = models.hub_for(body.get("model"), ctx_arg(body))
         gen = gen_config(body, hub.eng.max_len)
         rng = np.random.default_rng(gen.seed)
         hub.acquire("http")
@@ -569,14 +681,13 @@ def raw_completion(models: Models, body: Dict[str, Any], emit: Optional[Callable
                         "predicted_per_second": round(len(gen_ids) / max(t1 - tf, 1e-6), 2) if gen_ids else 0.0, "cache_n": reused}}
 
 
-# ----------------------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    models: Models = None  # type: ignore[assignment]
+    models: Models = None
     api_key: Optional[str] = None
     device = ""
 
-    def log_message(self, fmt, *args):  # noqa: D401
+    def log_message(self, fmt, *args):
         pass
 
     def _send(self, code: int, obj: Any, ctype: str = "application/json; charset=utf-8", headers=None) -> None:
@@ -602,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
         self._err(401, "需要 API key（Authorization: Bearer …）", "authentication_error")
         return False
 
-    def do_OPTIONS(self):  # noqa: N802
+    def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -610,7 +721,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         M = self.models
         path = self.path.split("?")[0]
         if not self._authed(path):
@@ -623,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
             if not f:
                 return self._err(404, f"沒有 {path}", "not_found_error")
             data, ctype, etag = f
-            if self.headers.get("If-None-Match") == etag:      # 瀏覽器手上的還是最新的
+            if self.headers.get("If-None-Match") == etag:
                 self.send_response(304)
                 self.send_header("ETag", etag)
                 self.send_header("Content-Length", "0")
@@ -632,16 +743,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, data, ctype, {"ETag": etag, "Cache-Control": "no-cache"})
         if path == "/health":
             return self._send(200, {"status": "ok", "model": M.hub.name if M.hub else None})
+        if path in ("/v1/tools", "/tools"):
+            if M.app is None:
+                return self._err(404, "這台伺服器沒有開工具（啟動時加了 --no-tools）", "not_found_error")
+            return self._send(200, M.app.catalog(tools_of(capabilities_of(M.paths[M.default()]))))
         if path in ("/v1/models", "/models"):
             return self._send(200, {"object": "list", "data": M.info()})
         if path == "/props":
             cur = M.hub
             return self._send(200, {
                 "model": M.default(), "models": [m["id"] for m in M.info()], "loaded_model": cur.name if cur else None,
-                "n_ctx": cur.eng.max_len if cur else export_ctx(M.paths[M.default()]), "total_slots": 1, "device": self.device,
+                **M.ctx_info(M.default()), "total_slots": 1, "device": self.device,
                 "chat_template": "nslm-chat/1.1", "cards": {k: v for k, v in M.cards.items()}, "nslm_engine": True,
+                "nslm_harness": M.app is not None,
                 "api_key_required": bool(self.api_key),
-                "think_hard_cap": THINK_HARD_CAP, "think_effort_depth": dict(THINK_EFFORT_DEPTH), "efforts": dict(EFFORTS),
+                "think_hard_cap": THINK_HARD_CAP, "think_effort_depth": dict(THINK_EFFORT_DEPTH), "efforts": dict(EFFORTS), "think_budget": dict(EFFORTS),
                 "default_generation_settings": {"temperature": 0.8, "top_p": 0.9, "top_k": 50, "repeat_penalty": 1.05,
                                                 "n_predict": DEFAULT_MAX_TOKENS, "max_think_tokens": 96},
                 "uptime_s": round(time.time() - M.started), "served": dict(M.served), "engine_sessions": len(M.sessions)})
@@ -675,6 +791,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
+    def _ping(self) -> None:
+        try:
+            self.wfile.write(b": ping\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout) as e:
+            raise Stop("client gone") from e
+
     def _sse(self, obj) -> None:
         try:
             self.wfile.write(("data: " + (obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)) + "\n\n").encode("utf-8"))
@@ -682,7 +805,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout) as e:
             raise Stop("client gone") from e
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         M = self.models
         path = self.path.split("?")[0]
         if not self._authed(path):
@@ -696,6 +819,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, out)
             if path in ("/v1/chat/completions", "/chat/completions"):
                 return self._chat(body)
+            if path == "/nslm/chat":
+                return self._harness_chat(body)
+            if path == "/nslm/tool_decide":
+                return self._send(200, {"ok": decide_tool(str(body.get("id") or ""), bool(body.get("allow")), bool(body.get("always")))})
+            if path == "/nslm/reminders":
+                return self._send(200, reminders_op(str(body.get("op") or ""), body.get("store"), body.get("args"), body.get("now")))
+            if path == "/nslm/session/remove":
+                if M.app is None:
+                    return self._err(404, "這台伺服器沒有開工具（啟動時加了 --no-tools）", "not_found_error")
+                return self._send(200, {"ok": M.app.drop(str(body.get("id") or ""))})
             if path in ("/completion", "/v1/completions", "/completions"):
                 return self._completion(body, openai=path != "/completion")
             if path in ("/tokenize", "/detokenize", "/apply-template"):
@@ -723,17 +856,17 @@ class Handler(BaseHTTPRequestHandler):
                                       user_nickname=body.get("user_nickname"))
                 return self._send(200, {"prompt": text})
             return self._err(404, f"沒有 {path}", "not_found_error")
-        except BadRequest as e:
+        except (BadRequest, AppChatError) as e:
             return self._err(400, str(e))
         except NotFound as e:
             return self._err(404, str(e), e.kind)
         except Stop:
             return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log(f"{path} 失敗：{type(e).__name__}: {e}")
             try:
                 return self._err(500, f"{type(e).__name__}: {e}", "server_error")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return
 
     def _chat(self, body):
@@ -751,13 +884,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "choices": [{"index": 0, "message": msg, "finish_reason": r["finish"]}], "usage": usage(r["usage"]),
                                     "timings": r["timings"], "nslm": {"guard": r["guard"], "n_ctx": r["n_ctx"], "ctx_parts": r["ctx_parts"]}})
         name = body.get("model") or M.default()
-        chunk = lambda delta, finish=None: {"id": cid, "object": "chat.completion.chunk", "created": created,  # noqa: E731
+        chunk = lambda delta, finish=None: {"id": cid, "object": "chat.completion.chunk", "created": created,
                                             "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
         self._sse_start()
         self._sse(chunk({"role": "assistant", "content": ""}))
         try:
             r = chat_completion(M, body, emit=lambda d: self._sse(chunk(d)))
-        except (BadRequest, NotFound) as e:                  # 串流已經開始：錯誤也用 SSE 送
+        except (BadRequest, NotFound) as e:
             self._sse({"error": {"message": str(e), "type": "invalid_request_error"}})
             self._sse("[DONE]")
             return
@@ -765,6 +898,35 @@ class Handler(BaseHTTPRequestHandler):
         last.update(timings=r["timings"], nslm={"guard": r["guard"], "n_ctx": r["n_ctx"], "ctx_parts": r["ctx_parts"]}, usage=usage(r["usage"]))
         self._sse(last)
         self._sse("[DONE]")
+
+    def _harness_chat(self, body):
+        M = self.models
+        cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+        name = body.get("model") or M.default()
+        chunk = lambda delta, finish=None: {"id": cid, "object": "chat.completion.chunk", "created": created,
+                                            "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        self._sse_start()
+        self._sse(chunk({"role": "assistant", "content": ""}))
+        try:
+            r, hub = harness_chat(M, body, lambda d: self._sse(chunk(d)), self._ping)
+        except Stop:
+            raise
+        except (BadRequest, NotFound, AppChatError) as e:
+            self._sse({"error": {"message": str(e), "type": "invalid_request_error"}})
+            self._sse("[DONE]")
+            return
+        except Exception as e:
+            log(f"/nslm/chat 失敗：{type(e).__name__}: {e}")
+            self._sse({"error": {"message": f"{type(e).__name__}: {e}", "type": "server_error"}})
+            self._sse("[DONE]")
+            return
+        last = chunk({}, r.finish)
+        last.update(outcome_usage(r))
+        if not (r.prompt or r.completion):
+            last.pop("usage")
+        self._sse(last)
+        self._sse("[DONE]")
+        settle_later(M, hub)
 
     def _completion(self, body, openai: bool):
         M = self.models
@@ -782,10 +944,10 @@ class Handler(BaseHTTPRequestHandler):
         name = body.get("model") or M.default()
         self._sse_start()
         if openai:
-            emit = lambda piece: self._sse({"id": cid, "object": "text_completion", "created": created, "model": name,  # noqa: E731
+            emit = lambda piece: self._sse({"id": cid, "object": "text_completion", "created": created, "model": name,
                                             "choices": [{"index": 0, "text": piece, "finish_reason": None}]})
         else:
-            emit = lambda piece: self._sse({"content": piece, "stop": False})  # noqa: E731
+            emit = lambda piece: self._sse({"content": piece, "stop": False})
         try:
             r = raw_completion(M, body, emit=emit)
         except (BadRequest, NotFound) as e:
@@ -800,16 +962,23 @@ class Handler(BaseHTTPRequestHandler):
                        "tokens_predicted": r["completion_n"], "tokens_evaluated": r["prompt_n"], "timings": r["timings"]})
 
 
-# ----------------------------------------------------------------------------- 啟動
 def load_cards(path: Optional[Path]) -> Dict[str, Dict[str, str]]:
     for p in ([path] if path else []) + [HERE / "cards.json"]:
         if p and p.exists():
             return json.loads(p.read_text(encoding="utf-8"))
     try:
-        from nslm.datagen.personas import NAGATO_SAKURA      # 在專案裡跑時直接拿訓練用的卡
+        from nslm.datagen.personas import NAGATO_SAKURA
         return {"nagato": dict(NAGATO_SAKURA)}
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {}
+
+
+def make_app(web: bool = True) -> AppChat:
+    if not web:
+        return AppChat()
+    from nslm.runtime.fetch import WebFetch
+    from nslm.runtime.web import WebSearch
+    return AppChat(web=WebSearch(keyless=True), fetch=WebFetch())
 
 
 def make_server(models: Models, host: str, port: int, api_key: Optional[str] = None, device: str = "") -> ThreadingHTTPServer:
@@ -832,8 +1001,11 @@ def main() -> int:
     ap.add_argument("--api-key-file", default=None, help="要求 Authorization: Bearer <key>（預設不用，和 llama.cpp 一樣）")
     ap.add_argument("--device", default="CPU（ONNX Runtime int8）", help="顯示在 /props 與網頁上的裝置說明")
     ap.add_argument("--preload", action="store_true", help="啟動時先載入預設模型")
+    ap.add_argument("--no-tools", action="store_true", help="不開工具（/nslm/chat、/v1/tools；網頁介面就沒有工具）")
+    ap.add_argument("--no-web", action="store_true", help="工具裡不放上網搜尋與讀網頁")
     a = ap.parse_args()
-    models = Models(find_models(a.model, a.models_dir), a.threads, a.max_len, load_cards(Path(a.cards) if a.cards else None))
+    app = None if a.no_tools else make_app(web=not a.no_web)
+    models = Models(find_models(a.model, a.models_dir), a.threads, a.max_len, load_cards(Path(a.cards) if a.cards else None), app=app)
     log(f"模型：{'、'.join(models.paths)}；角色卡：{'、'.join(models.cards) or '無'}")
     if a.preload:
         with models.lock:

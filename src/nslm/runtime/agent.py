@@ -1,15 +1,3 @@
-"""WebUI 的「工具模式」：每個載入的模型留一個 nslm.runtime.session.Session（上下文與工具引擎 v2）。
-
-瀏覽器每次都送整段歷史（伺服器不存對話）。所以：
-- 歷史和 Session 裡的一致（較短的一邊是較長一邊的結尾：瀏覽器只送最近幾輪、或 Session 壓縮掉了舊的）→ 直接接著做，
-  只 prefill 這一句；不一致（換了對話、重新生成、編輯過）→ 重建 Session（system 前綴照樣 prefill 一次，GPU 上幾十毫秒）。
-- 角色卡、暱稱、系統指示、思考、成人模式、工具開關寫在 system 區塊，任何一個變了就重建。
-  檔案卡（常駐記憶）變了只更新前綴後面的部分（set_core_memory）。
-- 這一句召回的記憶、設定集段落、現在時間以 volatile 加入：這一輪結束後拿掉，歷史裡不留過期的時間。
-- 引擎和舊的 ChatSession 共用：誰最後用過引擎記在 model["owner"]，換人用就重建（KV 不能共用）。
-- 工具：nslm.runtime.tools 的登錄；system 裡只放模型訓練過的（mem_search／mem_save）。
-"""
-
 from __future__ import annotations
 
 import json
@@ -17,6 +5,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .tools import TRAINED_TOOLS
 
 
 @dataclass
@@ -33,7 +23,16 @@ def _text(content: Any) -> str:
 
 
 def chat_pairs(msgs: Sequence[Dict[str, Any]]) -> List[Tuple[str, str]]:
-    return [(m["role"], _text(m.get("content")).strip()) for m in msgs if m.get("role") in ("user", "assistant")]
+    out: List[Tuple[str, str]] = []
+    for m in msgs:
+        if m.get("role") not in ("user", "assistant"):
+            continue
+        text = _text(m.get("content")).strip()
+        if m["role"] == "assistant" and out and out[-1][0] == "assistant":
+            out[-1] = ("assistant", "\n".join(t for t in (out[-1][1], text) if t))
+        else:
+            out.append((m["role"], text))
+    return out
 
 
 def history_matches(session_msgs: Sequence[Dict[str, Any]], browser: Sequence[Dict[str, Any]]) -> bool:
@@ -47,8 +46,13 @@ def history_matches(session_msgs: Sequence[Dict[str, Any]], browser: Sequence[Di
 
 
 def agent_key(req, tools_on: bool) -> str:
+    enabled = getattr(req, "enabled_tools", None)
+    rules = getattr(req, "perm_rules", None) or {}
     return json.dumps([req.card, req.user_nickname, req.system, bool(req.thinking), bool(req.adult), tools_on,
-                       getattr(req, "think_effort", "") or ""], ensure_ascii=False, sort_keys=True)   # 換強度＝system 變了，要重建
+                       getattr(req, "think_effort", "") or "", sorted(enabled) if enabled is not None else None,
+                       getattr(req, "mode", "auto") == "readonly",
+                       sorted(k for k, v in rules.items() if v == "deny")],
+                      ensure_ascii=False, sort_keys=True)
 
 
 def trimmed_history(req) -> List[Dict[str, Any]]:
@@ -58,11 +62,49 @@ def trimmed_history(req) -> List[Dict[str, Any]]:
     return [dict(m) for m in hist]
 
 
+TIME_TOOLS = ("current_time", "now")
+TOOL_THINK_TOKENS = 256
+
+
+def turn_thinking(model: Dict[str, Any], req, tools_on: bool) -> bool:
+    return bool(req.thinking) or bool(tools_on and model.get("tool_think"))
+
+
+def turn_now(model: Dict[str, Any], req, tools_on: bool, registered: Optional[Sequence[str]] = None) -> Optional[str]:
+    enabled = getattr(req, "enabled_tools", None)
+    for name in TIME_TOOLS:
+        usable = enabled is None or name in enabled
+        if tools_on and usable and name in (model.get("tools") or ()) and (registered is None or name in registered):
+            return None
+    if tools_on and "remind_add" in (model.get("tools") or ()) and getattr(req, "now_text", None):
+        from .tools import parse_now_text, tool_now_text
+        t = parse_now_text(req.now_text)
+        return tool_now_text(t) if (t and model.get("tool_protocol", 1) >= 2) else req.now_text
+    return req.turn_now()
+
+
+def core_memory(req) -> Optional[Dict[str, Any]]:
+    index = getattr(req, "memory_index", "") or ""
+    if req.memory and index:
+        return {"role": "memory", "content": list(req.memory) + [{"id": "idx", "source": "記憶檔", "time": "", "text": index}]}
+    if req.memory:
+        return {"role": "memory", "content": req.memory}
+    return {"role": "memory", "content": index} if index else None
+
+
+def tool_rounds(model: Dict[str, Any]) -> int:
+    from .harness import TOOL_ROUNDS
+    ver = model.get("tool_protocol", 1)
+    if ver >= 4:
+        return TOOL_ROUNDS
+    return (4 if model.get("tool_reflect") else 3) if ver >= 2 else 2
+
+
 def get_agent(model: Dict[str, Any], req, registry, gen, tools_on: bool) -> Tuple[Agent, bool]:
-    """回傳 (agent, 是否重建)。呼叫端持有 GEN_LOCK。"""
     from .session import Session
     key = agent_key(req, tools_on)
-    core = json.dumps(req.memory, ensure_ascii=False)
+    core_msg = core_memory(req)
+    core = json.dumps(core_msg, ensure_ascii=False)
     hist = trimmed_history(req)
     ag: Optional[Agent] = model.get("agent")
     fresh = (ag is None or ag.key != key or model.get("owner") is not ag or getattr(ag.session, "broken", False)
@@ -70,17 +112,25 @@ def get_agent(model: Dict[str, Any], req, registry, gen, tools_on: bool) -> Tupl
     if fresh:
         if "vocab" not in model:
             model["vocab"] = Session._vocab_of(model["tok"])
+        ver = model.get("tool_protocol", 1)
+        specs = registry.exposed(model.get("tools") or TRAINED_TOOLS, ver, getattr(req, "enabled_tools", None),
+                                 getattr(req, "mode", None)) if tools_on else ()
+        limits = registry.result_limits() if hasattr(registry, "result_limits") else {}
         sess = Session(model["engine"], model["tok"], persona=req.card, user_nickname=req.user_nickname, system=req.system,
-                       thinking=bool(req.thinking), adult=bool(req.adult), tools=registry.exposed() if tools_on else (),
+                       thinking=turn_thinking(model, req, tools_on), adult=bool(req.adult),
+                       tools=specs,
+                       max_tool_rounds=tool_rounds(model), max_result_tokens=96 if ver >= 2 else 64,
+                       reflect=bool(model.get("tool_reflect")),
+                       result_limits={k: v for k, v in limits.items() if any(s.name == k for s in specs)} or None,
                        tool_handlers=registry.handlers(), gen=gen, vocab=model["vocab"],
-                       core_memory={"role": "memory", "content": req.memory} if req.memory else None,
+                       core_memory=core_msg,
                        think_effort=(getattr(req, "think_effort", "") or "mid") if (req.thinking and model.get("think_effort")) else None)
         sess.load_history(hist)
         ag = Agent(key, sess, core)
         model["agent"] = ag
     else:
         if ag.core != core:
-            ag.session.set_core_memory({"role": "memory", "content": req.memory} if req.memory else None)
+            ag.session.set_core_memory(core_msg)
             ag.core = core
         ag.session.tool_handlers = registry.handlers()
         ag.session.gen = gen
@@ -89,19 +139,27 @@ def get_agent(model: Dict[str, Any], req, registry, gen, tools_on: bool) -> Tupl
     return ag, fresh
 
 
-def run_turn(model: Dict[str, Any], req, registry, gen, on_event: Callable, tools_on: bool) -> Dict[str, Any]:
-    """一輪：注入這一輪的記憶／設定集／時間（volatile）→ reply → 回傳結果摘要。例外（含 _Stop）往外丟，agent 會被作廢。"""
+def run_turn(model: Dict[str, Any], req, registry, gen, on_event: Callable, tools_on: bool, force=None) -> Dict[str, Any]:
+    if tools_on and model.get("tool_think") and model.get("tool_protocol", 1) == 2 and gen.max_think_tokens < TOOL_THINK_TOKENS:
+        gen.max_think_tokens = TOOL_THINK_TOKENS
     ag, fresh = get_agent(model, req, registry, gen, tools_on)
     sess = ag.session
+    if hasattr(registry, "begin_turn") and not getattr(req, "prepared", False):
+        registry.begin_turn(req.message or "")
     try:
-        recall, now = req.turn_recall(), req.turn_now()      # 時間只在問到時才附；問「剛剛說了什麼」時加對話紀錄（service.ChatRequest）
+        recall, now = req.turn_recall(), turn_now(model, req, tools_on, list(getattr(registry, "tools", None) or ()) or None)
         if recall:
             sess.add("memory", recall, volatile=True)
+        for extra in getattr(req, "scene_extra", ()):
+            sess.add("scene", extra, volatile=True)
         if now:
             sess.add("scene", now, volatile=True)
+        if force and not any(s.name == force[0] for s in sess.tools):
+            force = None
         before = sess.fed
-        rep = sess.reply(req.message, thinking=bool(req.thinking), tools=tools_on and bool(sess.tools), on_event=on_event)
+        rep = sess.reply(req.message, thinking=turn_thinking(model, req, tools_on), tools=tools_on and bool(sess.tools), on_event=on_event,
+                         force=force if (tools_on and sess.tools) else None)
     except BaseException:
-        model["agent"] = None                       # 中途停止或出錯：分段表和 KV 可能不一致，下一次重建
+        model["agent"] = None
         raise
     return {"result": rep.result, "stats": rep.stats, "rebuilt": fresh, "reused": before, "session": sess}

@@ -1,5 +1,3 @@
-"""NS → ONNX：prefill 與逐 token decode 的 ORT 輸出必須等於 PyTorch。"""
-
 import json
 import sys
 from pathlib import Path
@@ -11,8 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 ort = pytest.importorskip("onnxruntime")
 
-from nslm.modeling import NSConfig, NSForCausalLM  # noqa: E402
-from nslm.modeling.onnx_export import OrtRunner, export_onnx  # noqa: E402
+from nslm.modeling import NSConfig, NSForCausalLM
+from nslm.modeling.onnx_export import OrtRunner, export_onnx
 
 
 @pytest.mark.parametrize("variant", ["full", "baseline"])
@@ -38,11 +36,10 @@ def test_onnx_matches_pytorch(tmp_path, variant):
         logits, st = runner.step(ids[:, t:t + 1].numpy(), st)
         errs.append(abs(logits[0] - full[t]).max())
     assert max(errs) < 1e-4, errs
-    assert not runner.needs_total_len                       # 沒有視窗的 concat 圖：輸入和以前一樣
+    assert not runner.needs_total_len
 
 
-# ---------------------------------------------------------------- 局部:全域注意力（attn_window，2026-11-21）
-W = 4                                                       # 4 層、global_every=2：第 0、2 層局部（視窗 4），第 1、3 層全域
+W = 4
 
 
 def _windowed(head_dim=16, **over):
@@ -63,8 +60,6 @@ def _windowed(head_dim=16, **over):
 @pytest.mark.parametrize("over", [{}, {"engram_layers": [], "canon": ""}, {"global_every": 99}],
                          ids=["full", "kv-only", "all-local"])
 def test_onnx_window_matches_pytorch(tmp_path, kv, over):
-    """prefill（比視窗長）→ 分段 prefill（比視窗長）→ 逐 token 到 3 倍視窗：ORT 的 logits 等於 PyTorch 整段算；
-    局部層的 KV 狀態一直是 W−1 個位置，全域層照舊。all-local：沒有全域層（位置只能從 total_len 來）。"""
     from nslm.modeling.onnx_export import state_specs
     model = _windowed(**over)
     path = export_onnx(model, tmp_path / "ns.onnx", kv=kv)
@@ -96,7 +91,6 @@ def test_onnx_window_matches_pytorch(tmp_path, kv, over):
 
 
 def test_onnx_window_short_prompt_and_rejects_window_1(tmp_path):
-    """prompt 比視窗短（局部狀態還沒填滿，靠位置遮罩擋掉）：一個 token 一個 token 從頭餵也對。視窗 1 不能匯出。"""
     model = _windowed(engram_layers=[], canon="")
     path = export_onnx(model, tmp_path / "ns.onnx", kv="concat")
     runner = OrtRunner(path, model)
@@ -110,3 +104,17 @@ def test_onnx_window_short_prompt_and_rejects_window_1(tmp_path):
     assert max(errs) < 1e-4, errs
     with pytest.raises(ValueError):
         export_onnx(_windowed(attn_window=1, engram_layers=[], canon=""), tmp_path / "w1.onnx")
+
+
+def test_export_takes_capabilities_from_checkpoint_or_model_folder(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("export_onnx_script", Path(__file__).resolve().parents[1] / "scripts" / "deploy" / "export_onnx.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    ckpt = tmp_path / "model" / "ckpt-0000600"
+    ckpt.mkdir(parents=True)
+    assert script.capabilities_file(ckpt) is None
+    (tmp_path / "model" / script.CAPS_FILE).write_text('{"tool_protocol": 4}', encoding="utf-8")
+    assert script.capabilities_file(ckpt) == tmp_path / "model" / script.CAPS_FILE
+    (ckpt / script.CAPS_FILE).write_text('{"tool_protocol": 4}', encoding="utf-8")
+    assert script.capabilities_file(ckpt) == ckpt / script.CAPS_FILE

@@ -1,6 +1,3 @@
-//! 分詞器：讀模型資料夾裡的 `tokenizer.json`（Hugging Face tokenizers 格式；NFC＋Split＋ByteLevel＋BPE）。
-//! 和 `nslm_server.BoardTokenizer` 相同的兩個動作：編碼不加特殊 token、解碼不略過特殊 token。
-
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -29,12 +26,14 @@ impl Tokenizer {
         self.inner.token_to_id(token)
     }
 
-    /// 文字 → token ID（不加特殊 token）
+    pub fn to_json(&self) -> String {
+        self.inner.to_string(false).unwrap_or_default()
+    }
+
     pub fn encode(&self, text: &str) -> Vec<u32> {
         self.inner.encode(text, false).map(|e| e.get_ids().to_vec()).unwrap_or_default()
     }
 
-    /// token ID → 文字（控制 token 照樣輸出；不完整的 UTF-8 會以 U+FFFD 結尾）
     pub fn decode(&self, ids: &[u32]) -> String {
         self.inner.decode(ids, false).unwrap_or_default()
     }

@@ -1,12 +1,3 @@
-//! 取樣：溫度、top-k、top-p、重複懲罰、禁用 token（`src/nslm/runtime/sampling.py` 的移植），
-//! 以及和 NumPy 相同的亂數產生器（`np.random.default_rng(seed)`＝SeedSequence＋PCG64），
-//! 所以同一個種子、同樣的分數，裝置上選到的 token 和 Python 版相同。
-//!
-//! 和 Python 版不保證一樣的地方（都只在機率極小的邊界上）：
-//! - `exp` 的最後一位（NumPy 用自己的向量化實作）；只有在亂數剛好落在兩個 token 的交界時才會選到不同的 token。
-//! - top-p 的邊界上有「機率完全相同」的 token 時，留下哪一個（NumPy 的排序不穩定，不同機器也不一定相同）。
-
-/// 生成參數（預設值和 Python 的 `GenConfig` 相同）
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenConfig {
     pub max_new_tokens: usize,
@@ -25,7 +16,6 @@ impl Default for GenConfig {
     }
 }
 
-/// NumPy 的 `Generator(PCG64(SeedSequence(seed)))`
 #[derive(Debug, Clone)]
 pub struct NumpyRng {
     state: u128,
@@ -35,7 +25,6 @@ pub struct NumpyRng {
 const PCG_MULT: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
 
 impl NumpyRng {
-    /// `np.random.default_rng(seed)`；`None` 用系統的亂數當種子（每次不同）。
     pub fn new(seed: Option<u64>) -> Self {
         let entropy: Vec<u32> = match seed {
             Some(s) => {
@@ -68,7 +57,6 @@ impl NumpyRng {
         (hi ^ lo).rotate_right((self.state >> 122) as u32)
     }
 
-    /// `rng.random()`：[0, 1) 的雙精度浮點數
     pub fn random(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
     }
@@ -78,7 +66,6 @@ fn os_entropy() -> Vec<u32> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::time::{SystemTime, UNIX_EPOCH};
-    // 標準函式庫的 RandomState 每次建立都用作業系統的亂數設鍵；再混進時間
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     let mut words = Vec::with_capacity(4);
     for salt in 0..2u64 {
@@ -91,7 +78,6 @@ fn os_entropy() -> Vec<u32> {
     words
 }
 
-/// NumPy `SeedSequence(entropy).generate_state(n, uint32)`
 fn seed_sequence_state(entropy: &[u32], n_words: usize) -> Vec<u32> {
     const POOL: usize = 4;
     const INIT_A: u32 = 0x43b0_d7e5;
@@ -138,7 +124,6 @@ fn seed_sequence_state(entropy: &[u32], n_words: usize) -> Vec<u32> {
         .collect()
 }
 
-/// NumPy 對連續的雙精度陣列求和的方式（成對相加，8 個一組展開）：照做，機率的最後一位才會和 Python 相同。
 fn pairwise_sum(a: &[f64]) -> f64 {
     let n = a.len();
     if n < 8 {
@@ -169,7 +154,11 @@ fn pairwise_sum(a: &[f64]) -> f64 {
     }
 }
 
-/// 選下一個 token。`recent`：最近生成的 token（重複懲罰）；`banned`：這一步不可以出現的 token。
+pub fn sample_masked(logits: &[f32], rng: &mut NumpyRng, cfg: &GenConfig, recent: &[u32], allowed: &[bool]) -> u32 {
+    let masked: Vec<f32> = logits.iter().enumerate().map(|(i, &v)| if allowed.get(i).copied().unwrap_or(false) { v } else { f32::NEG_INFINITY }).collect();
+    sample_next(&masked, rng, cfg, recent, &[])
+}
+
 pub fn sample_next(logits: &[f32], rng: &mut NumpyRng, cfg: &GenConfig, recent: &[u32], banned: &[u32]) -> u32 {
     let n = logits.len();
     let mut x: Vec<f64> = logits.iter().map(|&v| f64::from(v)).collect();
@@ -213,13 +202,13 @@ pub fn sample_next(logits: &[f32], rng: &mut NumpyRng, cfg: &GenConfig, recent: 
     }
     if cfg.top_p < 1.0 {
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| p[b].total_cmp(&p[a])); // 機率由大到小（穩定排序：同機率的照 token 編號）
+        order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
         let mut q = vec![0.0f64; n];
         let mut cum = 0.0f64;
         for &i in &order {
             cum += p[i];
             if cum - p[i] < cfg.top_p {
-                q[i] = p[i]; // 至少保留機率最高的一個
+                q[i] = p[i];
             }
         }
         let total = pairwise_sum(&q);
@@ -228,7 +217,6 @@ pub fn sample_next(logits: &[f32], rng: &mut NumpyRng, cfg: &GenConfig, recent: 
         }
         p = q;
     }
-    // rng.choice(n, p=p)：累積機率正規化後，找第一個大於亂數的位置
     let mut cdf = Vec::with_capacity(n);
     let mut acc = 0.0f64;
     for &v in &p {
@@ -271,9 +259,9 @@ mod tests {
         let logits = [0.5f32, 3.0, 2.0, 3.0];
         let mut rng = NumpyRng::new(Some(1));
         let greedy = GenConfig { temperature: 0.0, ..GenConfig::default() };
-        assert_eq!(sample_next(&logits, &mut rng, &greedy, &[], &[]), 1); // 同分取第一個
+        assert_eq!(sample_next(&logits, &mut rng, &greedy, &[], &[]), 1);
         assert_eq!(sample_next(&logits, &mut rng, &greedy, &[], &[1]), 3);
-        assert_eq!(sample_next(&logits, &mut rng, &greedy, &[1, 3, 3], &[]), 1); // 重複懲罰：3.0/1.05 仍然最高
+        assert_eq!(sample_next(&logits, &mut rng, &greedy, &[1, 3, 3], &[]), 1);
         let top1 = GenConfig { top_k: 1, ..GenConfig::default() };
         for _ in 0..20 {
             assert_eq!(sample_next(&[0.1f32, 0.2, 5.0, 0.3], &mut rng, &top1, &[], &[]), 2);

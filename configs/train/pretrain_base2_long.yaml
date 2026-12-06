@@ -1,4 +1,3 @@
-# Base2 第二階段（長上下文）：和 pretrain_v2_long 相同，優化器換成 Muon（學習率和第一階段同樣是 AdamW 的 2 倍；這個比例在第二階段沒有另外測過）。
 total_tokens: 6.0e8
 tokens_per_step: 131072
 micro_batch_rows: 1

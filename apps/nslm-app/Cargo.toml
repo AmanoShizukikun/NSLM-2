@@ -7,13 +7,42 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# 除錯版不帶完整的除錯資訊：Android 的 debug APK 會把兩個 ABI 的函式庫原樣包進去（帶著是 311 MB）
 [profile.dev]
 debug = "line-tables-only"
 strip = "debuginfo"
+
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.nslm-core]
+opt-level = 3
+[profile.dev.package.candle-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.gemm]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.gemm-common]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.gemm-f32]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 opt-level = "s"
 lto = "thin"
 strip = true
 panic = "abort"
+
+[profile.release.package.candle-core]
+opt-level = 3
+[profile.release.package.gemm]
+opt-level = 3
+[profile.release.package.gemm-common]
+opt-level = 3
+[profile.release.package.gemm-f32]
+opt-level = 3

@@ -1,14 +1,3 @@
-r"""動作意圖 DSL（nslm-chat/1.0）：模型只輸出高階意圖與參數，metadata 一律由程式產生。
-
-文法：
-    action  := "none" | "none()" | skill "(" [arg ("," arg)*] ")"
-    arg     := key "=" value
-    skill, key := [a-z_][a-z0-9_]{0,31}
-    value   := [A-Za-z0-9_\-:.]{1,64}            （物件 ID、數字、列舉值）
-例：none、wave()、sit(target=chair_1)、pick_up(target=cup_2)
-不允許：多個動作、巢狀、引號字串、session_id/turn_id 等 metadata（由程式填）。
-"""
-
 from __future__ import annotations
 
 import re
@@ -31,8 +20,8 @@ class ActionError(ValueError):
 @dataclass(frozen=True)
 class SkillSpec:
     name: str
-    args: List[str] = field(default_factory=list)          # 必填參數，依序
-    target_args: Set[str] = field(default_factory=set)     # 這些參數必須指向目前場景中的物件（或 "user"）
+    args: List[str] = field(default_factory=list)
+    target_args: Set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -45,7 +34,6 @@ class ActionIntent:
 
 
 def parse_action(raw: str) -> Optional[ActionIntent]:
-    """回傳 None 代表明確的 no-action；格式錯誤丟 ActionError(invalid_action)。"""
     s = raw.strip()
     if s in ("none", "none()"):
         return None
@@ -69,7 +57,6 @@ def parse_action(raw: str) -> Optional[ActionIntent]:
 
 
 def validate_action(intent: Optional[ActionIntent], skills: Iterable[SkillSpec], scene_ids: Iterable[str]) -> Optional[ActionIntent]:
-    """依本輪允許的技能與場景物件驗證；不通過丟 ActionError，由 runtime 改為 no-action 並記錄。"""
     if intent is None:
         return None
     table = {s.name: s for s in skills}

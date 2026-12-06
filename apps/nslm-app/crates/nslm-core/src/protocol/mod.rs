@@ -1,15 +1,9 @@
-//! nslm-chat/1.1 協定：特殊 token、對話模板、串流解析。
-//!
-//! 這裡是 Python 版（`src/nslm/protocol/`）的移植，輸出要逐字相同——`tests/parity.rs` 用
-//! `scripts/gen_fixtures.py` 產生的標準答案比對。Python 那邊改了，這裡要跟著改並重新產生比對資料。
-
 pub mod parser;
 pub mod render;
 pub mod tokens;
 
 use serde_json::Value;
 
-/// Python 的真假值（`if x:`）：None、False、0、空字串、空串列、空字典是假。
 pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -21,7 +15,6 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
-/// Python 的 `str(x)`（JSON 來的值）：字串原樣、True／False、None、整數、浮點數。
 pub(crate) fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -41,7 +34,6 @@ pub(crate) fn py_str(v: &Value) -> String {
     }
 }
 
-/// Python 的 `repr(float)`：最短可還原的寫法；整數值帶「.0」，指數寫成 e+16、e-07。
 fn py_float_repr(f: f64) -> String {
     if f.is_nan() {
         return "nan".into();
@@ -49,7 +41,7 @@ fn py_float_repr(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "inf".into() } else { "-inf".into() };
     }
-    let s = format!("{f:?}"); // Rust 的 Debug 也是最短可還原：1.0、1.5、1e16、1e-7
+    let s = format!("{f:?}");
     match s.split_once('e') {
         Some((mantissa, exp)) => {
             let (sign, digits) = match exp.strip_prefix('-') {
@@ -63,7 +55,6 @@ fn py_float_repr(f: f64) -> String {
     }
 }
 
-/// Python 的 `str.strip()`：Unicode 空白，另外加上 U+001C–U+001F（Python 算空白，Unicode 的 White_Space 不算）。
 pub(crate) fn py_strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }

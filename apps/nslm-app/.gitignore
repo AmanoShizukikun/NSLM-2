@@ -1,0 +1,5 @@
+# 產生的前端、套件
+/ui/
+/node_modules/
+# 角色舞台的模型檔與函式庫（scripts/stage-assets.mjs 準備；各有自己的授權，不放進倉庫）
+/stage-assets/

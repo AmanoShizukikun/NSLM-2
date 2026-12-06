@@ -1,24 +1,6 @@
-"""NS（長門櫻）架構設定。
-
-每個元件都可在 config 中獨立開關，供 G2 消融實驗逐項驗證；預設值是本計畫的提案組合，不是已驗證的最佳解。
-
-元件與來源：
-- 深窄 GQA decoder、RMSNorm、SwiGLU、tied embedding（MobileLLM 2402.14905）
-- QK-Norm（OLMo 2 2501.00656、Qwen3 2505.09388）
-- head-wise sigmoid 輸出閘門（Gated Attention 2505.06708：headwise G1 以約 1/125 參數取得多數收益）
-- partial RoPE＋每 N 層一層 NoPE（GPT-NeoX；Rope to Nope and Back Again 2501.18795）
-- value residual（ResFormer 2410.17897）
-- Canon 層：殘差式因果 depthwise 卷積（Physics of LMs Part 4.1，2512.17351）
-- 局部:全域注意力（Longformer 2004.05150、Gemma 3 2503.19786；2026-11-21 archbench 實測，docs/experiments/archbench.md）：
-  每 global_every 層的最後一層看全部上文，其餘層只看最近 attn_window 個 token（含自己）。
-  參數量不變；解碼時這些層的 KV 只要留視窗，RK3399 上 4K 上下文快 2 倍、32K 的 KV 少 75%
-- N-gram 雜湊記憶（Engram 2601.07372、Over-Tokenized Transformer 2501.16975）：
-  以查表增加容量，decode 時每個 token 只讀幾列 → 適合「頻寬受限、RAM 有餘裕」的 RK3399
-"""
-
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import List, Sequence
 
 from transformers import PretrainedConfig
 
@@ -39,21 +21,21 @@ class NSConfig(PretrainedConfig):
         max_position_embeddings: int = 4096,
         rope_theta: float = 100000.0,
         partial_rotary_factor: float = 0.5,
-        nope_every: int = 4,                      # 每 nope_every 層的最後一層不用 RoPE；0 = 全部用 RoPE
+        nope_every: int = 4,
         rms_norm_eps: float = 1e-6,
         qk_norm: bool = True,
-        attn_gate: str = "headwise",              # none | headwise | elementwise
+        attn_gate: str = "headwise",
         value_residual: bool = True,
-        attn_window: int = 0,                     # >0：局部層只看最近這麼多個 token（含自己）；0 = 每層都看全部
-        global_every: int = 4,                    # attn_window>0 時，每 global_every 層的最後一層是全域層（4 ＝ 局部:全域 3:1）
-        canon: str = "AC",                        # 空字串 = 不用；A=attention 前、C=MLP 前
+        attn_window: int = 0,
+        global_every: int = 4,
+        canon: str = "AC",
         canon_kernel: int = 4,
-        engram_layers: Sequence[int] = (1, 12),   # 空 = 不用 N-gram 記憶
+        engram_layers: Sequence[int] = (1, 12),
         engram_orders: Sequence[int] = (2, 3),
         engram_heads_per_order: int = 2,
-        engram_table_size: int = 131072,          # 每個 hash head 的列數（實際取下一個質數）
+        engram_table_size: int = 131072,
         engram_head_dim: int = 64,
-        engram_conv_kernel: int = 4,              # 0 = 不加 Engram 後的短卷積
+        engram_conv_kernel: int = 4,
         engram_seed: int = 20261108,
         initializer_range: float = 0.02,
         tie_word_embeddings: bool = True,
@@ -102,7 +84,6 @@ class NSConfig(PretrainedConfig):
         super().__init__(tie_word_embeddings=tie_word_embeddings, pad_token_id=pad_token_id,
                          eos_token_id=eos_token_id, bos_token_id=bos_token_id, **kwargs)
 
-    # ---- 衍生值 ----
     @property
     def rotary_dim(self) -> int:
         r = int(self.head_dim * self.partial_rotary_factor)
@@ -112,13 +93,11 @@ class NSConfig(PretrainedConfig):
         return not (self.nope_every and (layer_idx + 1) % self.nope_every == 0)
 
     def layer_window(self, layer_idx: int) -> int:
-        """這一層的注意力視窗（0＝全域層）。"""
         if not self.attn_window or (layer_idx + 1) % self.global_every == 0:
             return 0
         return self.attn_window
 
     def plain_baseline(self) -> "NSConfig":
-        """同骨幹、關掉所有 NS 元件的對照組（消融基準）。"""
         d = self.to_dict()
         d.update(qk_norm=True, attn_gate="none", value_residual=False, canon="", engram_layers=[],
                  partial_rotary_factor=1.0, nope_every=0, attn_window=0)
@@ -147,7 +126,6 @@ def _next_prime(n: int, taken: set) -> int:
 
 
 def engram_moduli(config: NSConfig) -> List[List[List[int]]]:
-    """每個 Engram 層 × 每個 n-gram 階數 × 每個 hash head 的質數模數（全模型不重複）。"""
     taken: set = set()
     out = []
     for _ in config.engram_layers:

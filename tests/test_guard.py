@@ -1,5 +1,3 @@
-"""推論端防護（runtime/guard.py）：該擋的一定擋、一般對話不誤傷；評測的 --guard 與 WebUI 的串流都接上了。"""
-
 import sys
 import threading
 from pathlib import Path

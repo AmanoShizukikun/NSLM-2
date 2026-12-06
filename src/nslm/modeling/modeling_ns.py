@@ -1,11 +1,3 @@
-"""NS（長門櫻）架構：PyTorch 實作，相容 transformers（PreTrainedModel＋GenerationMixin＋DynamicCache）。
-
-狀態（state）有三種，三條路徑共用同一套元件程式碼：
-- 訓練：整段序列，可帶 segment_ids 做文件隔離打包（attention、Canon、Engram 都不跨文件）。
-- HF 推論：KV 存在 DynamicCache，Canon／Engram 的小狀態存在 cache.ns_states（dict）。
-- ONNX 匯出：所有狀態都是明確的輸入／輸出張量（見 onnx_export.py），runtime 不需要 Python 物件。
-"""
-
 from __future__ import annotations
 
 import math
@@ -23,9 +15,7 @@ from .configuration_ns import NSConfig, engram_moduli
 States = Dict[str, torch.Tensor]
 
 
-# ----------------------------------------------------------------------------- 基礎元件
 def _fast_path(x: torch.Tensor) -> bool:
-    """CUDA 上、非 ONNX 匯出時走融合／varlen 實作；CPU、匯出、增量解碼走原本的參考實作（兩者數值等價）。"""
     return x.is_cuda and not torch.onnx.is_in_onnx_export()
 
 
@@ -42,8 +32,6 @@ class NSRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _fast_path(x):
-            # 融合 kernel（fp32 計算）。autocast 下直接輸出 autocast dtype：後面的 q／k／v／gate／MLP 各個 linear
-            # 原本都會各自把 fp32 輸出再轉一次 bf16，數值完全相同、只是重複轉換。殘差流仍是 fp32。
             xx = x if x.dtype == self.weight.dtype else x.to(self.weight.dtype)
             y = F.rms_norm(xx, (xx.shape[-1],), self.weight, self.eps)
             return y.to(torch.get_autocast_dtype("cuda")) if torch.is_autocast_enabled("cuda") else y
@@ -54,7 +42,6 @@ class NSRMSNorm(nn.Module):
 
 
 def seg_shift_masks(segment_ids: Optional[torch.Tensor], max_shift: int) -> Optional[torch.Tensor]:
-    """回傳 [B, T, max_shift+1] bool：位置 t 與 t-j 是否屬於同一文件（j 超出序列開頭為 False）。"""
     if segment_ids is None:
         return None
     B, T = segment_ids.shape
@@ -66,9 +53,6 @@ def seg_shift_masks(segment_ids: Optional[torch.Tensor], max_shift: int) -> Opti
 
 
 def _boundary_fix(seg: torch.Tensor, kernel: int, dilation: int):
-    """seg：seg_shift_masks 的 [B,T,S+1]。找出「有 tap 會讀到其他文件」的位置（每篇文件開頭 S 個以內），
-    回傳 (扁平位置 [n], 各 tap 的來源位置 [n,K], 各 tap 是否同文件 [n,K])；沒有這種位置時回傳 None。
-    nonzero 會同步 GPU，所以快取在 seg 物件上，同一次 forward 的所有層共用。"""
     cache = getattr(seg, "_ns_fix", None)
     if cache is None:
         cache = {}
@@ -86,30 +70,26 @@ def _boundary_fix(seg: torch.Tensor, kernel: int, dilation: int):
             cache[key] = None
         else:
             sh = torch.tensor(shifts, device=seg.device)
-            valid = seg.reshape(B * T, -1)[pos][:, sh]                       # [n,K]
-            src = torch.where(valid, pos[:, None] - sh[None, :], pos[:, None])  # 無效 tap 指向自己（會被 where 選成 0）
+            valid = seg.reshape(B * T, -1)[pos][:, sh]
+            src = torch.where(valid, pos[:, None] - sh[None, :], pos[:, None])
             cache[key] = (pos, src, valid)
     return cache[key]
 
 
 class CausalDWConv(nn.Module):
-    """殘差式因果 depthwise 卷積：y = x + act(conv(norm(x)))；以「狀態串接＋位移相加」實作，
-    訓練、增量解碼與 ONNX 匯出走同一段程式，無資料相依分支。"""
-
     def __init__(self, dim: int, kernel: int, dilation: int = 1, pre_norm: bool = False, act: bool = False, eps: float = 1e-6):
         super().__init__()
         self.kernel, self.dilation = kernel, dilation
         self.state_len = (kernel - 1) * dilation
-        self.weight = nn.Parameter(torch.zeros(kernel, dim))  # 0 初始化 → 起始時為恆等映射
+        self.weight = nn.Parameter(torch.zeros(kernel, dim))
         self.norm = NSRMSNorm(dim, eps) if pre_norm else None
         self.act = act
 
     def _fast(self, u: torch.Tensor, seg: Optional[torch.Tensor]) -> torch.Tensor:
-        """一次 depthwise conv1d 算完所有 tap，再扣掉跨文件邊界的少數 tap（每篇文件只有前 S 個位置）。"""
         B, T, D = u.shape
         K, dil, S = self.kernel, self.dilation, self.state_len
         cdt = _amp_dtype(u)
-        w = self.weight.flip(0).t().unsqueeze(1).to(cdt)        # [D,1,K]：conv 的第 k 個 tap ↔ 位移 (K-1-k)·dil
+        w = self.weight.flip(0).t().unsqueeze(1).to(cdt)
         y = F.conv1d(u.to(cdt).transpose(1, 2), w, padding=S, dilation=dil, groups=D)[..., :T].transpose(1, 2)
         if seg is None or S == 0:
             return y
@@ -117,12 +97,11 @@ class CausalDWConv(nn.Module):
         if fix is None:
             return y
         pos, src, valid = fix
-        # 邊界附近的位置只用同一篇文件的 tap 重算後覆寫（不是「算進去再扣掉」：那樣會留下取決於前一篇文件的捨入殘差）
         uf = u.reshape(B * T, D).to(cdt)
         g = uf.index_select(0, src.reshape(-1)).view(-1, K, D)
         g = torch.where(valid[..., None], g, torch.zeros((), dtype=g.dtype, device=g.device))
-        val = (g * self.weight.to(cdt)[None]).sum(1)                     # tap j 的位移 = j·dil，與 self.weight[j] 對應
-        return y.reshape(B * T, D).index_copy(0, pos, val.to(y.dtype)).view(B, T, D)  # autocast 會把 sum 升成 fp32
+        val = (g * self.weight.to(cdt)[None]).sum(1)
+        return y.reshape(B * T, D).index_copy(0, pos, val.to(y.dtype)).view(B, T, D)
 
     def forward(self, x: torch.Tensor, state: Optional[torch.Tensor], seg: Optional[torch.Tensor]
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -137,16 +116,13 @@ class CausalDWConv(nn.Module):
             return x + out, new_state
         if state is None:
             state = u.new_zeros(B, self.state_len, D)
-        ext = torch.cat([state if state.dtype == u.dtype else state.to(u.dtype), u], dim=1)  # 同型別時不留 Cast 節點
+        ext = torch.cat([state if state.dtype == u.dtype else state.to(u.dtype), u], dim=1)
         S = self.state_len
         if seg is None:
-            # 增量解碼與 ONNX 匯出：一個 depthwise Conv（左側脈絡由 state 提供，不用 padding，輸出剛好 T 個位置）。
-            # 逐 tap 切片在 ONNX 裡每個切片都帶一串依動態長度計算的 Shape／Gather／Slice，24 層加起來上千個小節點，
-            # 在 RK3399 上讓 decode 慢了 14–16%；Conv 版每組只剩 Concat、Transpose、Conv、Transpose、Slice。
-            w = self.weight.flip(0).t().unsqueeze(1)                 # [D,1,K]：第 k 個 tap ↔ 位移 (K-1-k)·dil
+            w = self.weight.flip(0).t().unsqueeze(1)
             w = w if w.dtype == ext.dtype else w.to(ext.dtype)
             fold = self.norm is None and not self.act
-            if fold:  # y = x + conv(x)：殘差等於位移 0 的 tap 權重加 1，少一個 Add 節點（權重運算在 ORT 裡會被常數折疊）
+            if fold:
                 w = w + torch.tensor([0.0] * (self.kernel - 1) + [1.0], dtype=w.dtype, device=w.device).view(1, 1, -1)
             out = F.conv1d(ext.transpose(1, 2), w, dilation=self.dilation, groups=D).transpose(1, 2)
             if fold:
@@ -162,7 +138,7 @@ class CausalDWConv(nn.Module):
                 out = term if out is None else out + term
         if self.act:
             out = F.silu(out)
-        new_state = ext[:, -S:] if S > 0 else ext[:, :0]  # 固定的負索引：ONNX 裡不需要算長度
+        new_state = ext[:, -S:] if S > 0 else ext[:, :0]
         return x + out, new_state
 
 
@@ -174,8 +150,8 @@ class NSRotary(nn.Module):
         self.register_buffer("inv_freq", inv, persistent=True)
 
     def forward(self, position_ids: torch.Tensor, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
-        freqs = position_ids[..., None].float() * self.inv_freq  # [B, T, rot/2]
-        emb = torch.cat([freqs, freqs], dim=-1)[:, None]          # [B, 1, T, rot]
+        freqs = position_ids[..., None].float() * self.inv_freq
+        emb = torch.cat([freqs, freqs], dim=-1)[:, None]
         return emb.cos().to(dtype), emb.sin().to(dtype)
 
 
@@ -201,22 +177,18 @@ class NSMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
-# ----------------------------------------------------------------------------- Attention
 KVUpdate = Callable[[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
 
 
 def _varlen_supported(device: torch.device) -> bool:
-    """mem-efficient varlen kernel：sm80 以上支援 bf16；Turing（T4、1660 Ti，sm75）只有 fp16／fp32。"""
     amp = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
     return not (amp == torch.bfloat16 and torch.cuda.get_device_capability(device)[0] < 8)
 
 
 class VarlenInfo:
-    """打包訓練的文件邊界：cu_seqlens（展平 B×T 後每篇文件的起點）與最長文件長度。"""
-
     def __init__(self, cu: torch.Tensor, max_len: int, segment_ids: Optional[torch.Tensor] = None):
         self.cu, self.max_len = cu, max_len
-        self.segment_ids = segment_ids          # 局部層（滑動視窗）要用：varlen kernel 沒有視窗，改走 windowed_attention
+        self.segment_ids = segment_ids
 
     @staticmethod
     def from_segments(segment_ids: torch.Tensor) -> "VarlenInfo":
@@ -229,9 +201,6 @@ class VarlenInfo:
 
 
 class _VarlenCausalAttn(torch.autograd.Function):
-    """mem-efficient attention 的 varlen 模式（custom_mask_type=1：因果、從每篇文件左上角起算）。
-    Windows 版 PyTorch 沒有編入 flash attention，但有這個 kernel（nested tensor 的 SDPA 也是走它）。"""
-
     @staticmethod
     def forward(ctx, q, k, v, cu, max_len: int, scale: float):
         out, lse, seed, off, _, _ = torch.ops.aten._efficient_attention_forward(
@@ -270,9 +239,8 @@ class NSAttention(nn.Module):
         self.value_residual = config.value_residual and layer_idx > 0
         if self.value_residual:
             self.v_lambda = nn.Parameter(torch.tensor([0.5, 0.5]))
-        self.window = config.layer_window(layer_idx)   # >0：局部層，只看最近 window 個 token（含自己）
-        self.manual = False  # ONNX 匯出時設為 True，避免 SDPA 的匯出差異
-        # 匯出用：整段 attention（含 KV 快取）交給外部實作，例如 ORT 的 GroupQueryAttention；簽名 (q, k, v) → [B,H,T,hd]
+        self.window = config.layer_window(layer_idx)
+        self.manual = False
         self.attn_impl: Optional[Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]] = None
 
     def forward(self, x, cos, sin, v_first, kv_update: KVUpdate, mask: Optional[torch.Tensor], is_causal: bool):
@@ -296,24 +264,23 @@ class NSAttention(nn.Module):
             W, S = self.window, k.shape[2]
             whole = S == T and not self.manual and not torch.onnx.is_in_onnx_export()
             if isinstance(mask, VarlenInfo) or (mask is None and whole and T > W):
-                # 整段（訓練、評估）：分塊算，記憶體 T×2W。文件隔離用 segment_ids
                 cdt = _amp_dtype(q)
                 seg = mask.segment_ids if isinstance(mask, VarlenInfo) else None
                 out = windowed_attention(q.to(cdt), k.to(cdt), v.to(cdt), W, seg)
                 return self._gated_out(out, x), v_first
             if mask is None and T == 1:
-                k, v = k[:, :, -W:], v[:, :, -W:]          # 逐 token 解碼：只留視窗內的 KV 來算
+                k, v = k[:, :, -W:], v[:, :, -W:]
             elif S > W:
                 qp = torch.arange(S - T, S, device=q.device)[:, None]
                 kp = torch.arange(S, device=q.device)[None, :]
-                win = (kp <= qp) & (qp - kp < W)           # [T,S]
+                win = (kp <= qp) & (qp - kp < W)
                 mask = win[None, None] if mask is None else mask & win
                 is_causal = False
         if isinstance(mask, VarlenInfo):
             cdt = _amp_dtype(q)
             if rep > 1:
                 k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
-            flat = lambda t: t.to(cdt).transpose(1, 2).reshape(1, B * T, self.H, self.hd)  # noqa: E731
+            flat = lambda t: t.to(cdt).transpose(1, 2).reshape(1, B * T, self.H, self.hd)
             out = _VarlenCausalAttn.apply(flat(q), flat(k), flat(v), mask.cu, mask.max_len, 1.0 / math.sqrt(self.hd))
             out = out.view(B, T, self.H, self.hd)
             if self.gate_kind == "headwise":
@@ -331,7 +298,6 @@ class NSAttention(nn.Module):
         return self._gated_out(out, x), v_first
 
     def _gated_out(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        """out: [B,H,T,hd] → 門控 → o_proj。"""
         B, T, _ = x.shape
         if self.gate_kind == "headwise":
             out = out * torch.sigmoid(self.gate_proj(x)).transpose(1, 2).unsqueeze(-1)
@@ -342,32 +308,21 @@ class NSAttention(nn.Module):
 
 def grouped_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor], is_causal: bool,
                       scale: float) -> torch.Tensor:
-    """手寫 attention（ONNX 匯出與 CPU 推論用）。GQA 不複製 K/V：同一組的 query head 疊在一起，和共用的 K/V 相乘。
-
-    q: [B,H,T,hd]；k、v: [B,Hkv,S,hd]；mask: bool，可廣播成 [B,1,T,S]（True＝可看）。回傳 [B,H,T,hd]。
-    舊版用 repeat_interleave 把 K/V 複製成 H 份；decode 時每一步都要多搬 (H/Hkv - 1) 份整個快取。
-    """
     B, H, T, hd = q.shape
     Hkv, S = k.shape[1], k.shape[2]
     rep = H // Hkv
-    att = (q.reshape(B, Hkv, rep * T, hd) @ k.transpose(-1, -2)) * scale          # [B,Hkv,rep·T,S]
+    att = (q.reshape(B, Hkv, rep * T, hd) @ k.transpose(-1, -2)) * scale
     if mask is None and is_causal and T > 1:
         mask = torch.ones(T, S, dtype=torch.bool, device=q.device).tril(S - T)
     if mask is not None:
         att = att.view(B, Hkv, rep, T, S).masked_fill(~mask.unsqueeze(-3), torch.finfo(att.dtype).min)
         att = att.view(B, Hkv, rep * T, S)
-    out = torch.softmax(att.float(), dim=-1).to(q.dtype) @ v                     # [B,Hkv,rep·T,hd]
+    out = torch.softmax(att.float(), dim=-1).to(q.dtype) @ v
     return out.view(B, H, T, hd)
 
 
 def windowed_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: int,
                        segment_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """滑動視窗注意力（整段序列、沒有 KV 快取）：每個位置只看自己和前面 window−1 個位置裡、同一篇文件的 token。
-
-    q: [B,H,T,hd]；k、v: [B,Hkv,T,hd]；segment_ids: [B,T]（None＝整列是同一篇）。回傳 [B,H,T,hd]。
-    把序列切成每塊 window 個位置，每塊的 query 只和「前一塊＋自己這塊」的 key 相乘：記憶體是 T×2·window，不是 T×T，
-    32K 的訓練視窗也放得下。結果和「T×T 遮罩＝因果 & 距離 < window & 同文件」的注意力相同。
-    """
     B, H, T, hd = q.shape
     W = window
     rep = H // k.shape[1]
@@ -376,43 +331,34 @@ def windowed_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window
     if segment_ids is None:
         seg = torch.zeros(B, T, dtype=torch.long, device=q.device)
     else:
-        seg = segment_ids - segment_ids.amin()             # 文件編號 ≥0；−1、−2 留給「序列開頭之前」與「補齊的尾巴」
+        seg = segment_ids - segment_ids.amin()
     pad = (-T) % W
     if pad:
         q, k, v = (F.pad(t, (0, 0, 0, pad)) for t in (q, k, v))
         seg = F.pad(seg, (0, pad), value=-2)
     nb = (T + pad) // W
 
-    def blocks(t: torch.Tensor) -> torch.Tensor:            # [B,H,nb·W,hd] → [B,nb,H,W,hd]
+    def blocks(t: torch.Tensor) -> torch.Tensor:
         return t.reshape(B, H, nb, W, hd).transpose(1, 2)
 
-    def with_prev(t: torch.Tensor, dim: int, fill: float) -> torch.Tensor:     # 每塊前面接上前一塊（第一塊接 fill）
+    def with_prev(t: torch.Tensor, dim: int, fill: float) -> torch.Tensor:
         first = torch.full_like(t[:, :1], fill)
         return torch.cat([torch.cat([first, t[:, :-1]], dim=1), t], dim=dim)
 
     qb = blocks(q)
-    kk, vv = with_prev(blocks(k), 3, 0.0), with_prev(blocks(v), 3, 0.0)       # [B,nb,H,2W,hd]
+    kk, vv = with_prev(blocks(k), 3, 0.0), with_prev(blocks(v), 3, 0.0)
     sb = seg.view(B, nb, W)
-    sk = with_prev(sb, 2, -1)                                                  # [B,nb,2W]
+    sk = with_prev(sb, 2, -1)
     i = torch.arange(W, device=q.device)[:, None]
     j = torch.arange(2 * W, device=q.device)[None, :]
-    band = (j > i) & (j <= i + W)                            # key j 的位置＝塊起點 − W + j；要 0 ≤ (i + W − j) < W
-    mask = band[None, None] & (sb[..., :, None] == sk[..., None, :])           # [B,nb,W,2W]
+    band = (j > i) & (j <= i + W)
+    mask = band[None, None] & (sb[..., :, None] == sk[..., None, :])
     out = F.scaled_dot_product_attention(qb.reshape(B * nb, H, W, hd), kk.reshape(B * nb, H, 2 * W, hd),
                                          vv.reshape(B * nb, H, 2 * W, hd), attn_mask=mask.view(B * nb, 1, W, 2 * W))
     return out.view(B, nb, H, W, hd).transpose(1, 2).reshape(B, H, nb * W, hd)[:, :, :T]
 
 
-# ----------------------------------------------------------------------------- N-gram 記憶（Engram 式）
 class NSNGramMemory(nn.Module):
-    """以 token ID 的 2/3-gram 雜湊查表，經 hidden-state 條件閘門融入殘差流。
-
-    decode 時每個 token 只讀 (階數×head) 列 → 增加容量但幾乎不增加記憶體頻寬與計算。
-    雜湊：mix = Σ_k tok_{t-k} * m_k（多項式雜湊；Engram 原作用 XOR，但舊版 ONNX 匯出器不支援，
-    改用 Mul/Add/Mod 三種最基本的 int64 運算），idx = mix mod p_h（每個 head 一個不重複質數）。
-    乘數 < 2^40、token id < 2^17、最多 3 項相加 → < 2^59，不會溢位 int64，PyTorch 與 ONNX 結果逐位元一致。
-    """
-
     def __init__(self, config: NSConfig, slot: int, moduli: List[List[int]]):
         super().__init__()
         d = config.hidden_size
@@ -463,7 +409,7 @@ class NSNGramMemory(nn.Module):
         if prev_ids is None:
             prev_ids = torch.full((B, self.max_n - 1), self.pad_id, dtype=torch.long, device=input_ids.device)
         ids_ext = torch.cat([prev_ids, input_ids], dim=1)
-        emb = self.table(self.hash_indices(ids_ext, T, seg)).flatten(-2)          # [B, T, mem_dim]
+        emb = self.table(self.hash_indices(ids_ext, T, seg)).flatten(-2)
         g = (self.key_norm(self.key_proj(emb)) * self.query_norm(h)).sum(-1, keepdim=True) * self.scale
         g = torch.sigmoid(torch.sign(g) * torch.sqrt(g.abs().clamp_min(1e-6)))
         value = g * self.value_proj(emb)
@@ -473,7 +419,6 @@ class NSNGramMemory(nn.Module):
         return value, ids_ext[:, ids_ext.shape[1] - (self.max_n - 1):], new_conv
 
 
-# ----------------------------------------------------------------------------- Decoder
 class NSDecoderLayer(nn.Module):
     def __init__(self, config: NSConfig, layer_idx: int, engram: Optional[NSNGramMemory]):
         super().__init__()
@@ -533,7 +478,7 @@ class NSPreTrainedModel(PreTrainedModel):
             if name.endswith(("o_proj.weight", "down_proj.weight")):
                 nn.init.normal_(p, 0.0, scaled)
             elif name.endswith("engram.value_proj.weight"):
-                nn.init.zeros_(p)  # 記憶分支起始為 0，不干擾早期訓練
+                nn.init.zeros_(p)
 
 
 class NSModel(NSPreTrainedModel):
@@ -553,7 +498,7 @@ class NSModel(NSPreTrainedModel):
         if config.engram_layers:
             n = max(config.engram_orders)
             shifts += [n - 1, max(config.engram_conv_kernel - 1, 0) * n]
-        self.max_shift = max(shifts)  # 文件隔離遮罩需要往前看幾個位置
+        self.max_shift = max(shifts)
         self.gradient_checkpointing = False
         self.post_init()
 
@@ -605,7 +550,7 @@ class NSForCausalLM(NSPreTrainedModel, GenerationMixin):
         B, T = input_ids.shape
         use_cache = self.config.use_cache if use_cache is None else use_cache
         if segment_ids is not None:
-            use_cache = False  # 文件隔離打包只用於訓練
+            use_cache = False
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
         past = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -646,7 +591,6 @@ class NSForCausalLM(NSPreTrainedModel, GenerationMixin):
         return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=past_key_values if use_cache else None)
 
     def forward_hidden(self, input_ids: torch.LongTensor, segment_ids: Optional[torch.LongTensor] = None) -> torch.Tensor:
-        """訓練用：只回傳最後一層 hidden（不算整個 LM head），由 trainer 做分塊 cross-entropy。"""
         B, T = input_ids.shape
         if segment_ids is not None:
             position_ids = _positions_from_segments(segment_ids)
@@ -702,5 +646,5 @@ def count_parameters(model: nn.Module) -> Dict[str, int]:
         else:
             groups["norms_misc"] += n
     groups["total"] = sum(groups.values())
-    groups["dense_per_token"] = groups["total"] - groups["engram_table"]  # decode 時每 token 要讀的參數（tied：embedding＝LM head）
+    groups["dense_per_token"] = groups["total"] - groups["engram_table"]
     return groups

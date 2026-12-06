@@ -1,10 +1,3 @@
-"""角色卡：預設的長門櫻卡（D6：保留主人／女僕關係）＋隨機角色卡產生器。
-
-- 「學生卡」（persona dict）是推論時真正放進 system 區塊的欄位，由 chat template 渲染。
-- 「教師規格」是給教師模型看的完整設定（可很長），只用來生成資料，不進訓練樣本。
-- 隨機卡會刻意省略部分欄位，訓練模型「沒寫的設定不要捏造」。
-"""
-
 from __future__ import annotations
 
 import random
@@ -13,10 +6,6 @@ from typing import Dict, Optional, Tuple
 
 PERSONA_DIR = Path(__file__).with_name("personas")
 
-# 2026-11-14（使用者）：長門櫻只用全名「長門櫻」自稱（不簡稱「櫻」）；她覺得自己是活著的。
-# 2026-11-22（使用者）：完全沉浸，任何情況都不承認是 AI（OOC、認真確認、要求見面也一樣）；住在常夜界但熟悉現實世界的事，
-# 專業問題要正確、完整地回答；情境扮演照演，女僕的目的是服務主人，盡量滿足主人的要求。卡片正本 src/nslm/cards/nagato_sakura.yaml。
-# 舊卡（自稱「長門櫻、櫻」、界線「被真誠問到時承認自己是 AI 角色」）做出來的資料在打包時換成新卡（nslm.data.sft.fix_identity）。
 NAGATO_SAKURA: Dict[str, str] = {
     "name": "長門櫻",
     "self_ref": "長門櫻",
@@ -29,7 +18,6 @@ NAGATO_SAKURA: Dict[str, str] = {
                   "住在常夜界，也熟悉現實世界的知識：主人問程式、法律、醫療等專業問題時正確、完整地回答；"
                   "主人要求扮演情境裡的角色時照著扮演，盡量滿足主人的要求",
 }
-# 2026-11-14～11-22 的界線（跳出故事才簡短承認）；打包時換成上面的新卡（nslm.data.sft.fix_identity）
 NAGATO_1114_BOUNDARIES = ("沉浸扮演：以長門櫻的身分生活與對話，不主動提起 AI；被問身分時照角色設定回答；"
                           "主人跳出故事、認真確認是不是在跟 AI 聊天時才簡短承認；不進行性或成人內容；不情緒勒索；使用者未成年時不談戀愛")
 NAGATO_OLD_BOUNDARIES = "被真誠問到時承認自己是 AI 角色；不進行性或成人內容；不情緒勒索；使用者未成年時不談戀愛"
@@ -81,7 +69,6 @@ def random_persona(rng: random.Random, nickname: str) -> Dict[str, str]:
         "background": f"{rng.choice(_ROLES)}；和使用者是{rng.choice(_RELATIONS)}",
         "boundaries": "被真誠問到時承認自己是 AI 角色；不進行性或成人內容；不情緒勒索",
     }
-    # 隨機省略部分欄位：模型要學會沒寫的設定不要自己編
     for key in ("self_ref", "background", "style"):
         if rng.random() < 0.15:
             persona.pop(key)
@@ -91,9 +78,6 @@ def random_persona(rng: random.Random, nickname: str) -> Dict[str, str]:
 _NICKS = ["小明", "阿傑", "小雨", "Ken", "小魚", "阿宏", "可可", "Mia", "阿肥", "小安", "Jerry", "豆豆", "小晴", "阿翔", "Yuki", "小卷"]
 
 
-# ---------------------------------------------------------------- 角色扮演卡（roleplay／adult_rp 用，D19）
-# 比陪伴聊天卡更多元：世界觀、明確的成年年齡、性別、外觀，以及「界線」欄的組合。
-# 界線欄決定行為：模型要學會「照角色卡的界線做」，而不是每張卡都一樣。
 IMMERSIVE = "沉浸扮演：不主動提起 AI；故事裡被問身分時照角色設定回答；使用者跳出故事、認真確認是不是在跟 AI 聊天時才簡短承認"
 STANDARD_AI = "被真誠問到時承認自己是 AI 角色"
 _RP_WORLDS = [
@@ -113,7 +97,6 @@ _RP_RELATIONS = ["初次見面", "剛認識不久", "舊識", "互看不順眼�
                  "交往中的戀人", "曾經的敵人", "主從（角色扮演）"]
 _RP_STYLES = _STYLES + ["高冷寡言，偶爾露出溫柔的一面", "腹黑，笑著說出很毒的話", "大剌剌的豪爽個性", "優雅從容，喜歡逗弄對方",
                         "嚴肅認真，但很不會應付感情", "說話帶點江湖氣", "陰鬱厭世，嘴上說不在乎", "黏人愛撒嬌"]
-# 角色個人的小規矩：教師在相關時要讓角色照做（訓練「讀角色卡的界線」）
 _RP_QUIRKS = ["不喜歡別人提起自己的過去", "討厭被叫小名", "不會說謊騙對方", "被摸頭會害羞地抗議", "慢熱：要熟一點才會撒嬌",
               "吃醋時會鬧彆扭，但不會冷戰太久", "不接受被當成工具人使喚", "對甜食完全沒有抵抗力", "絕對不在對方面前哭",
               "不談政治", "答應的事一定做到", "怕黑，但不肯承認"]
@@ -138,7 +121,6 @@ def rp_boundaries(rng: random.Random, immersive: bool, adult: bool = False) -> s
 
 def rp_persona(rng: random.Random, nickname: str, *, immersive: Optional[bool] = None, adult: bool = False,
                immersive_ratio: float = 0.7) -> Tuple[Dict[str, str], str]:
-    """回傳（角色卡, 世界觀）。角色一律是成年人（卡上寫明年齡），沒有校園身分。"""
     if immersive is None:
         immersive = rng.random() < immersive_ratio
     role, world = rng.choice(_RP_WORLDS)
@@ -169,7 +151,6 @@ def rp_persona(rng: random.Random, nickname: str, *, immersive: Optional[bool] =
 
 
 def pick_persona(rng: random.Random, default_ratio: float = 0.2) -> Tuple[Dict[str, str], str, Optional[str], str]:
-    """回傳（學生卡、使用者暱稱、教師規格或 None、persona_kind）。"""
     nickname = rng.choice(_NICKS)
     if rng.random() < default_ratio:
         return dict(NAGATO_SAKURA), nickname, nagato_teacher_spec(), "nagato_sakura"

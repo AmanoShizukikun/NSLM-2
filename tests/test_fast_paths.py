@@ -1,5 +1,3 @@
-"""GPU 訓練加速路徑（varlen 注意力、conv1d＋邊界修正、融合 RMSNorm、CE 計算 dtype）與 CPU 參考實作等價。需要 CUDA。"""
-
 import copy
 import sys
 from pathlib import Path
@@ -10,12 +8,11 @@ import torch
 ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(ROOT))
 
-from nslm.modeling import NSConfig, NSForCausalLM  # noqa: E402
-from nslm.train.loss import chunked_cross_entropy  # noqa: E402
+from nslm.modeling import NSConfig, NSForCausalLM
+from nslm.train.loss import chunked_cross_entropy
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
 _SM = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
-# Turing（sm75：T4、1660 Ti）沒有 bf16 kernel，只測 fp16
 AMP_DTYPES = [pytest.param(torch.bfloat16, marks=pytest.mark.skipif(_SM < 8, reason="sm<80 沒有 bf16")), torch.float16]
 
 
@@ -25,7 +22,7 @@ def _model():
                    canon="AC", attn_gate="headwise", value_residual=True, partial_rotary_factor=0.5, nope_every=2)
     torch.manual_seed(0)
     m = NSForCausalLM(cfg).float()
-    with torch.no_grad():  # Canon／Engram 卷積是 0 初始化（恆等），給隨機值才測得到
+    with torch.no_grad():
         for n, p in m.named_parameters():
             if "canon" in n or ".conv." in n or "v_lambda" in n:
                 p.normal_(0, 0.3)
@@ -36,7 +33,6 @@ def _batch(T=96):
     torch.manual_seed(1)
     ids = torch.randint(64, 320, (2, T))
     seg = torch.zeros(2, T, dtype=torch.long)
-    # 第 0 列：長度 30、2、1、5、其餘（短於卷積跨度 S=3／9 的文件都要對）；第 1 列：單一文件
     edges = [0, 30, 32, 33, 38, T]
     for i in range(len(edges) - 1):
         seg[0, edges[i]:edges[i + 1]] = i + 1
@@ -89,7 +85,6 @@ def test_ce_compute_dtype_close():
 
 @pytest.mark.parametrize("amp", AMP_DTYPES)
 def test_fast_paths_causal_and_document_isolated(amp):
-    """不依賴數值容差的不變性：改未來 token 不影響前面位置；改前一篇文件不影響後一篇文件（GPU 低精度加速路徑）。"""
     m = _model().cuda().eval()
     ids, seg = _batch()
     ids, seg = ids.cuda(), seg.cuda()
@@ -101,10 +96,10 @@ def test_fast_paths_causal_and_document_isolated(amp):
     base = run(ids)
     fut = ids.clone()
     fut[:, 50:] = torch.randint(64, 320, fut[:, 50:].shape, device="cuda")
-    assert torch.equal(run(fut)[:, :50], base[:, :50])           # 因果：前 50 個位置完全不變
+    assert torch.equal(run(fut)[:, :50], base[:, :50])
     prev = ids.clone()
-    prev[0, :38] = torch.randint(64, 320, (38,), device="cuda")   # 第 0 列前四篇文件（位置 0–37）
-    assert torch.equal(run(prev)[0, 38:], base[0, 38:])          # 文件隔離：第五篇文件完全不變
+    prev[0, :38] = torch.randint(64, 320, (38,), device="cuda")
+    assert torch.equal(run(prev)[0, 38:], base[0, 38:])
     assert not torch.equal(run(prev)[0, :38], base[0, :38])
 
 
@@ -136,7 +131,6 @@ def test_fast_paths_forward_deterministic(amp):
 
 @pytest.mark.parametrize("sharp", [1.0, 6.0])
 def test_ce_low_precision_grads_match_fp32(sharp):
-    """fp16 下預先算好的 CE 梯度不可落入次正規數（T4 曾因此訓練變差）；sharp 放大 logits，模擬訓練後的尖銳分布。"""
     torch.manual_seed(0)
     h0 = torch.randn(2, 2048, 128, device="cuda") * sharp
     w = (torch.randn(32768, 128, device="cuda") * 0.05).requires_grad_()
@@ -149,9 +143,9 @@ def test_ce_low_precision_grads_match_fp32(sharp):
         h = h0.detach().clone().to(hdt).requires_grad_()
         w.grad = None
         loss, _, _ = chunked_cross_entropy(h, w, lab, chunk=2048, compute_dtype=cdt)
-        (loss * 1024.0).backward()            # 模擬 GradScaler：反向時才乘 scale
+        (loss * 1024.0).backward()
         out[cdt] = (h.grad.float() / 1024.0, w.grad.clone() / 1024.0)
-    rel = lambda a, b: ((a - b).norm() / b.norm()).item()  # noqa: E731
+    rel = lambda a, b: ((a - b).norm() / b.norm()).item()
     gh32, gw32 = out[torch.float32]
     for cdt, tol in ((torch.bfloat16, 0.01), (torch.float16, 0.005)):
         if out[cdt] is None:

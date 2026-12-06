@@ -1,0 +1,201 @@
+{
+ "version": "1.0",
+ "truncation": null,
+ "padding": null,
+ "added_tokens": [
+  {
+   "id": 0,
+   "content": "<|pad|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 1,
+   "content": "<|endoftext|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 2,
+   "content": "<|im_start|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 3,
+   "content": "<|im_end|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 63,
+   "content": "<user-word>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": true,
+   "special": false
+  }
+ ],
+ "normalizer": null,
+ "pre_tokenizer": null,
+ "post_processor": null,
+ "decoder": null,
+ "model": {
+  "type": "BPE",
+  "dropout": null,
+  "unk_token": null,
+  "continuing_subword_prefix": null,
+  "end_of_word_suffix": null,
+  "fuse_unk": false,
+  "byte_fallback": false,
+  "ignore_merges": false,
+  "vocab": {
+   "a": 4,
+   "b": 5,
+   "c": 6,
+   "d": 7,
+   "e": 8,
+   "f": 9,
+   "g": 10,
+   "h": 11,
+   "i": 12,
+   "j": 13,
+   "k": 14,
+   "l": 15,
+   "m": 16,
+   "n": 17,
+   "o": 18,
+   "p": 19,
+   "q": 20,
+   "r": 21,
+   "s": 22,
+   "t": 23,
+   "u": 24,
+   "v": 25,
+   "w": 26,
+   "x": 27,
+   "y": 28,
+   "z": 29,
+   "0": 30,
+   "1": 31,
+   "2": 32,
+   "3": 33,
+   "4": 34,
+   "5": 35,
+   "6": 36,
+   "7": 37,
+   "8": 38,
+   "9": 39,
+   "ab": 40,
+   "cd": 41,
+   "ef": 42,
+   "gh": 43,
+   "ij": 44,
+   "kl": 45,
+   "mn": 46,
+   "op": 47,
+   "qr": 48,
+   "st": 49,
+   "uv": 51,
+   "wx": 52,
+   "yz": 53,
+   "01": 54,
+   "23": 55,
+   "45": 56,
+   "67": 57,
+   "89": 58,
+   "abcd": 59
+  },
+  "merges": [
+   [
+    "a",
+    "b"
+   ],
+   [
+    "c",
+    "d"
+   ],
+   [
+    "e",
+    "f"
+   ],
+   [
+    "g",
+    "h"
+   ],
+   [
+    "i",
+    "j"
+   ],
+   [
+    "k",
+    "l"
+   ],
+   [
+    "m",
+    "n"
+   ],
+   [
+    "o",
+    "p"
+   ],
+   [
+    "q",
+    "r"
+   ],
+   [
+    "s",
+    "t"
+   ],
+   [
+    "u",
+    "v"
+   ],
+   [
+    "w",
+    "x"
+   ],
+   [
+    "y",
+    "z"
+   ],
+   [
+    "0",
+    "1"
+   ],
+   [
+    "2",
+    "3"
+   ],
+   [
+    "4",
+    "5"
+   ],
+   [
+    "6",
+    "7"
+   ],
+   [
+    "8",
+    "9"
+   ],
+   [
+    "ab",
+    "cd"
+   ]
+  ]
+ }
+}

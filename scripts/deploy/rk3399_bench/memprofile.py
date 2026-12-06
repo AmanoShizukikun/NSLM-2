@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""板上記憶體剖析：每個階段後的 RSS，以及 ORT 設定（prepack、arena）對峰值與速度的影響。
-只支援 concat KV 的模型；shared KV 與分段 prefill 的記憶體用 measure.py 的 peak_rss_mb 看。
-局部:全域注意力（attn_window>0）的 concat 圖多一個 total_len 輸入（這一步結束後的上下文長度），這裡會照位置餵；
-局部層的 KV 狀態大小固定（W−1 個位置），初始全 0 就對。
-
-    taskset -c 4,5 python3 memprofile.py --model ns-s-q4 --threads 2
-    taskset -c 4,5 python3 memprofile.py --model ns-s-q4 --threads 2 --config session.disable_prepacking=1
-    MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 taskset -c 4,5 python3 memprofile.py --model ns-s-q4
-
-輸出一行 JSON（各階段 RSS、峰值、decode 速度），方便比較。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -66,7 +54,7 @@ def main() -> int:
 
     def run(ids, st):
         feed = {k: v for k, v in st.items() if k != "_pos"}
-        if "_pos" in st:                                     # 局部:全域：total_len＝這一步結束後的上下文長度
+        if "_pos" in st:
             st["_pos"] += ids.shape[1]
             feed["total_len"] = np.array([st["_pos"]], dtype=np.int64)
         outs = sess.run(None, {"input_ids": ids, **feed})

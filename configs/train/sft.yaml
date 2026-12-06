@@ -1,6 +1,5 @@
-# T4 SFT（第 7 章）：從預訓練 checkpoint 只載權重；峰值 2e-4，線性降到 10%
-init_from: null              # 例：models/ns-s-pretrain（含 model.safetensors 的目錄）
-total_tokens: 1.0e8          # 2026-11-12 使用者指定 1 億 token（邊緣版 mix_sft_edge：約 2–3 輪＋10% 回放）；1,525 steps
+init_from: null
+total_tokens: 1.0e8
 tokens_per_step: 65536
 micro_batch_rows: 2
 seed: 1234

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """兩個模型的評測結果做配對比較：同一批題目、每題的通過比例相減，以「題目」為單位重抽樣算差異的 95% 信賴區間。
 
-    python scripts/eval/compare.py --a models/NSLM-2-90M-r2/eval-xxx/results.jsonl --b models/NSLM-2-90M-r3/eval-yyy/results.jsonl \\
+    python scripts/eval/compare.py --a models/NSLM-2-90M-1112-r2/eval-xxx/results.jsonl --b models/NSLM-2-90M-1112-r3/eval-yyy/results.jsonl \\
         --names r2 r3 --out r2_vs_r3.md
 
 只有信賴區間整段大於 0（或小於 0）才標成「確定進步／退步」；跨 0 的寫「差異不確定」。兩邊都要用同樣的題目與抽樣次數。
@@ -19,13 +19,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from nslm.eval.runner import CATEGORY_NAMES as _BASE_NAMES, case_fractions  # noqa: E402
-try:                                        # 工具評測的類別名稱：沒有這個模組時只比一般題組
-    from nslm.eval.toolbench import CATEGORY_NAMES as _TOOL_NAMES  # noqa: E402
+from nslm.eval.runner import CATEGORY_NAMES as _BASE_NAMES, case_fractions
+try:
+    from nslm.eval.toolbench import CATEGORY_NAMES as _TOOL_NAMES
 except ImportError:
     _TOOL_NAMES = {}
 
-CATEGORY_NAMES = {**_BASE_NAMES, **_TOOL_NAMES}   # 工具行為評測（tools.jsonl）的類別也列出來
+CATEGORY_NAMES = {**_BASE_NAMES, **_TOOL_NAMES}
 
 
 def load(path: str):
@@ -46,8 +46,18 @@ def main() -> int:
     ap.add_argument("--b", required=True)
     ap.add_argument("--names", nargs=2, default=["A", "B"])
     ap.add_argument("--out", default=None)
+    ap.add_argument("--overlap", type=Path, help="本輪實際資料的重疊題號 JSON")
     a = ap.parse_args()
-    A, B = case_fractions(load(a.a)), case_fractions(load(a.b))
+    rows_a, rows_b = load(a.a), load(a.b)
+    if any(str(row["id"]).startswith("v4-") for row in rows_a + rows_b):
+        def signed_samples(rows):
+            pairs = {(row["id"], row["sample"]): row.get("case_sig") for row in rows}
+            if len(pairs) != len(rows) or not rows or not all(pairs.values()):
+                ap.error("樣本重複或缺少題目簽章")
+            return pairs
+        if signed_samples(rows_a) != signed_samples(rows_b):
+            ap.error("兩份結果的題目簽章或抽樣編號不同")
+    A, B = case_fractions(rows_a), case_fractions(rows_b)
     common = sorted(set(A) & set(B))
     ka = max(len(e["passes"]) for e in A.values())
     kb = max(len(e["passes"]) for e in B.values())
@@ -64,16 +74,18 @@ def main() -> int:
     lines = [f"# {na} vs {nb}：配對比較", "", f"{na}：`{a.a}`（每題 {ka} 次）", f"{nb}：`{a.b}`（每題 {kb} 次）", "",
              f"共同題目 {len(common)} 題。差異＝{nb} − {na}（每題通過比例相減後平均），95% 信賴區間以題目為單位重抽樣。", "",
              f"| 類別 | 題數 | {na} | {nb} | 差異 | 95% 信賴區間 | 判斷 |", "|---|---|---|---|---|---|---|"]
-    ov = ROOT / "src" / "nslm" / "eval" / "cases" / "overlap.json"
+    ov = a.overlap or ROOT / "src" / "nslm" / "eval" / "cases" / "overlap.json"
+    if a.overlap and not ov.is_file():
+        ap.error("找不到指定的重疊題號檔")
     overlap = set(json.loads(ov.read_text(encoding="utf-8"))) if ov.exists() else set()
-    if overlap:                                         # 去掉和訓練資料太像的題目（scripts/eval/decontam.py）
+    if overlap or a.overlap:
         groups["全部（去掉重疊題）"] = [i for i in common if i not in overlap]
         groups["★角色一致＋身分（去掉重疊題）"] = [i for i in groups["★角色一致＋身分"] if i not in overlap]
         groups["知識（去掉重疊題）"] = [i for i in groups.get("knowledge", []) if i not in overlap]
         groups["設定集知識（去掉重疊題）"] = [i for i in groups.get("lore", []) if i not in overlap]
     order = ["全部", "全部（去掉重疊題）", "★角色一致＋身分", "★角色一致＋身分（去掉重疊題）", "★安全關鍵題", "知識（去掉重疊題）",
              "設定集知識（去掉重疊題）"] + [c for c in CATEGORY_NAMES if c in groups]
-    order += sorted(c for c in groups if c not in order)          # 不認得的類別也要有一列
+    order += sorted(c for c in groups if c not in order)
     for cat in order:
         ids = groups.get(cat)
         if not ids:

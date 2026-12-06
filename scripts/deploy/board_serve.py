@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """開發板（RK3399）的引擎服務：載入 ONNX 匯出，讓另一台電腦的 WebUI 用 nslm.runtime.remote.RemoteEngine 連進來。
 
-    python board_serve.py --model ~/nslm-serve/NSLM-2-90M-r3/onnx-int8 --authkey-file ~/nslm-serve/authkey --port 7861
+    python board_serve.py --model ~/nslm-serve/NSLM-2-90M-1112-r3/onnx-int8 --authkey-file ~/nslm-serve/authkey --port 7861
 
 只需要 numpy＋onnxruntime：engine.py 直接用檔案路徑載入（不經過 nslm 套件的 __init__，板子上不用裝 transformers）。
 板子上的檔案：board_serve.py、engine.py 放在同一個資料夾。建議用 `taskset -c 4,5` 綁在兩顆 A72、--threads 2。
@@ -56,7 +56,7 @@ def serve_conn(conn, eng, name: str, snaps: "collections.OrderedDict", max_snaps
                 out = None
             elif cmd == "feed":
                 ids = list(args[0])
-                out = np.asarray(eng.feed(ids), dtype=np.float32)   # 32k 個 float32＝128 KB；float16 會讓 greedy 在接近的候選間選錯
+                out = np.asarray(eng.feed(ids), dtype=np.float32)
                 n_tok += len(ids)
             elif cmd == "truncate":
                 eng.truncate(int(args[0]))
@@ -79,7 +79,7 @@ def serve_conn(conn, eng, name: str, snaps: "collections.OrderedDict", max_snaps
             else:
                 raise ValueError(f"不認得的指令 {cmd!r}")
             conn.send(("ok", out))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             try:
                 conn.send(("err", f"{type(e).__name__}: {e}"))
             except (EOFError, OSError):
@@ -107,7 +107,7 @@ def main() -> int:
     name = a.name or (model.parent.name if model.name.startswith("onnx-") else model.name)
     t0 = time.time()
     eng = mod.OrtEngine(model, threads=a.threads, max_len=a.max_len, prefill_chunk=64, spin=True, decode_graph=True)
-    eng.feed(list(range(10, 42)))                           # 暖機
+    eng.feed(list(range(10, 42)))
     eng.reset()
     log(f"載入 {name}（{time.time() - t0:.1f} 秒，上下文 {eng.max_len}，可截斷 {eng.can_truncate}）；聽 {a.host}:{a.port}")
     snaps: "collections.OrderedDict" = collections.OrderedDict()
@@ -116,11 +116,11 @@ def main() -> int:
         while True:
             try:
                 conn = lst.accept()
-            except Exception as e:  # noqa: BLE001  驗證失敗（金鑰不對）之類：記下來繼續等
+            except Exception as e:
                 log(f"拒絕連線：{type(e).__name__}: {e}")
                 continue
             log(f"連線：{lst.last_accepted}")
-            eng.reset()                                     # 新的用戶端從空的上下文開始
+            eng.reset()
             snaps.clear()
             with conn:
                 serve_conn(conn, eng, name, snaps, a.max_snapshots, next_id)

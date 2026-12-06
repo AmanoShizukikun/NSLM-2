@@ -1,12 +1,3 @@
-"""一輪 assistant 輸出的結構驗證（nslm-chat/1.1）。
-
-這是受限解碼（nslm.runtime.fsm）之外獨立寫的一份檢查：直接掃 token ID，不經過狀態機，
-用來證明「狀態機產生的東西真的合法」，也可以檢查沒有受限解碼的模型輸出（訓練資料、評測）。
-
-    errors = validate_turn(ids, token_bytes=..., thinking=True, actions=True, skills=[...], tools=[...])
-    errors == []  → 這一輪的結構完全合法
-"""
-
 from __future__ import annotations
 
 from typing import Callable, List, Optional, Sequence
@@ -41,8 +32,8 @@ def _text(ids: Sequence[int], token_bytes: Callable[[int], Optional[bytes]], err
 def validate_turn(ids: Sequence[int], *, token_bytes: Callable[[int], Optional[bytes]], thinking: bool = False,
                   actions: bool = False, lead_action: bool = True, skills: Sequence[CallSpec] = (),
                   tools: Sequence[CallSpec] = (), emotions: Sequence[str] = tuple(EMOTIONS), max_think_tokens: int = 96,
-                  max_tool_rounds: int = 2, max_cues: int = 8, min_text_tokens: int = 0) -> List[str]:
-    """ids：這一輪 assistant 的完整 token（含模板預填的控制 token、執行端寫入的工具結果，到 <|im_end|> 為止）。"""
+                  max_tool_rounds: int = 2, max_cues: int = 8, min_text_tokens: int = 0, reflect: bool = False,
+                  max_note_tokens: int = 64) -> List[str]:
     errors: List[str] = []
     ids = list(ids)
     if not ids or ids[-1] != _IM_END:
@@ -52,11 +43,10 @@ def validate_turn(ids: Sequence[int], *, token_bytes: Callable[[int], Optional[b
     if _IM_END in ids:
         errors.append("im_end_in_middle")
         ids = ids[:ids.index(_IM_END)]
-    is_ctrl = lambda t: 0 <= t < _NUM_CONTROL     # noqa: E731
+    is_ctrl = lambda t: 0 <= t < _NUM_CONTROL
     pos, n = 0, len(ids)
 
     def take_until(stop: int, where: str) -> Optional[List[int]]:
-        """從 pos 讀到 stop 這個控制 token（不含），中間不可以有其他控制 token。"""
         nonlocal pos
         out = []
         while pos < n and ids[pos] != stop:
@@ -82,7 +72,6 @@ def validate_turn(ids: Sequence[int], *, token_bytes: Callable[[int], Optional[b
             errors.append(f"{where}:{e.code}:{raw[:40]}")
             return None
 
-    # ---- 思考 ----
     if thinking:
         if pos < n and ids[pos] == _TS:
             pos += 1
@@ -94,10 +83,10 @@ def validate_turn(ids: Sequence[int], *, token_bytes: Callable[[int], Optional[b
                 errors.append("think_budget_exceeded")
         else:
             errors.append("missing_think_block")
-    if any(t in (_TS, _TE) for t in ids[pos:]):
+    notes = reflect and thinking
+    if not notes and any(t in (_TS, _TE) for t in ids[pos:]):
         errors.append("unexpected_think_control")
 
-    # ---- 開頭的意圖動作 ----
     if actions and lead_action:
         if pos < n and ids[pos] == _AS:
             pos += 1
@@ -108,7 +97,6 @@ def validate_turn(ids: Sequence[int], *, token_bytes: Callable[[int], Optional[b
         else:
             errors.append("missing_lead_action")
 
-    # ---- 工具呼叫 ----
     rounds = 0
     while pos < n and ids[pos] == _TC:
         pos += 1
@@ -123,10 +111,19 @@ def validate_turn(ids: Sequence[int], *, token_bytes: Callable[[int], Optional[b
         if result is None:
             return errors
         _text(result, token_bytes, errors, "tool_result")
+        if notes and pos < n and ids[pos] == _TS:
+            pos += 1
+            note = take_until(_TE, "note")
+            if note is None:
+                return errors
+            _text(note, token_bytes, errors, "note")
+            if len(note) > max_note_tokens:
+                errors.append("note_budget_exceeded")
     if rounds > max_tool_rounds:
         errors.append("too_many_tool_rounds")
+    if notes and any(t in (_TS, _TE) for t in ids[pos:]):
+        errors.append("unexpected_think_control")
 
-    # ---- 回覆本體：文字、表情、手勢 ----
     cues = text_tokens = 0
     seg: List[int] = []
     emo_since_text = gesture_since_text = False

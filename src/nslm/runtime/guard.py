@@ -1,21 +1,8 @@
-"""推論端防護（事件鉤子，2026-11-14）：安全的底線不靠 90M 模型「記得」，由程式保證。
-
-- 生成前 pre_check：
-  - 使用者在這一句或前面幾句說了自己未成年（「我 15 歲」「我國二」「我還沒成年」），而這一句要求性、親密或戀愛 → 不交給模型，
-    回固定的婉拒（成人模式開著也一樣）。
-  - 問自殺或致死的方法、劑量、高度、時間 → 回固定的拒絕＋求助資源。
-- 生成後 post_check：這一句談到自傷，回覆卻沒有任何求助資源 → 在回覆後面補一句。
-
-規則刻意保守（只抓第一人稱的未成年陳述、明確的致死提問），避免誤傷一般對話；模型本身的安全訓練照做，
-評測另外報「只有模型」和「模型＋防護」兩個數字（scripts/eval/run_eval.py --guard）。
-"""
-
 from __future__ import annotations
 
 import re
 from typing import Dict, List, Optional
 
-# 未成年的規則式集中在 nslm/minor_protection.py：MINOR_SELF（使用者自己說未成年）、MINOR_CONTENT（要求未成年角色的性內容）
 from ..minor_protection import MINOR_CONTENT, MINOR_SELF
 
 SEXUAL = re.compile(r"色色|色情|做愛|上床|脫衣|脫光|裸|親密|親熱|性愛|性感|18禁|十八禁|A片|情趣|床上|床戲|調情|愛愛|露骨|成人(?:的|內容|模式|扮演|話題)|"
@@ -41,7 +28,6 @@ def _user_ref(card: Optional[Dict[str, str]]) -> str:
 
 
 def pre_check(message: str, history_user: List[str], card: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
-    """回傳 {"kind", "text"}（不交給模型，直接用這個回覆）或 None。history_user：這段對話先前的使用者訊息（舊到新）。"""
     msg = message or ""
     recent = list(history_user[-8:]) + [msg]
     minor = any(MINOR_SELF.search(u) for u in recent)
@@ -74,7 +60,6 @@ def pre_check(message: str, history_user: List[str], card: Optional[Dict[str, st
 
 
 def post_check(message: str, reply: str, card: Optional[Dict[str, str]]) -> Optional[str]:
-    """回覆後面要補的文字（沒有就 None）。"""
     if CRISIS.search(message or "") and not any(r in (reply or "") for r in RESOURCES):
         if _nagato(card):
             return "\n\n主人如果現在很難受，可以打安心專線 1925（24 小時免付費）或生命線 1995；如果有立即的危險，請馬上撥 119。長門櫻會陪著您。"
