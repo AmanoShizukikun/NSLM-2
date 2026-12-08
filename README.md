@@ -6,6 +6,11 @@
 
 \[ 中文 | [English](assets/docs/README_en.md) | [日本語](assets/docs/README_jp.md) \]
 
+> [!TIP]
+> **不用安裝，直接在瀏覽器試玩：[和長門櫻聊天](https://amanoshizukikun.github.io/apps/sakura-chat/)**
+>
+> 第一次會把 NSLM-2-90M-1206（fp16，約 190 MB）下載到瀏覽器，之後就在你的裝置上執行：支援 WebGPU 就用顯示卡，不支援就用 CPU。對話、記憶與提醒只存在這個瀏覽器；用到網路搜尋時才會連維基百科。
+
 ## 簡介
 **NSLM-2**（Nagato Sakura Language Model 2，長門櫻語言模型第 2 代）是從零訓練的小型語言模型，以及它的訓練管線、推理端與聊天介面。模型專注在**繁體中文（台灣）的角色扮演與陪伴聊天**，也兼顧英文與日文；9 千萬參數，量化後可以在 2 GB 記憶體的開發板上即時對話。
 

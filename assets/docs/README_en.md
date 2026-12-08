@@ -6,6 +6,11 @@
 
 \[ [中文](../../README.md) | English | [日本語](README_jp.md) \]
 
+> [!TIP]
+> **Try it in your browser, nothing to install: [Chat with Nagato Sakura](https://amanoshizukikun.github.io/apps/sakura-chat/)**
+>
+> On the first visit NSLM-2-90M-1206 (fp16, about 190 MB) is downloaded into the browser and then runs on your device: on the GPU through WebGPU when available, otherwise on the CPU. Conversations, memories and reminders stay in your browser; only web searches go out, to Wikipedia. The interface is in Traditional Chinese.
+
 > This page is a shorter version of the Chinese README, which is the reference.
 
 ## Introduction
